@@ -36,6 +36,14 @@ Each call to Codex or Gemini takes a `mode`: `answer` (read-only) or `edit`
 `workspace-write` sandbox, Antigravity's `accept-edits`). An `edit` result
 ends with `git status --short` so the head can review what changed.
 
+A call to Codex or Gemini has no time limit. Each one runs as a job: a
+process of its own, tied to no call and no session. The call waits two
+minutes for the answer; a player that needs longer keeps working, the call
+hands back a job id, and the head carries on with other pieces. When the job
+ends the session is told, and `collect` reads the answer. A job outlives a
+reload of the mod, a lost connection and the session itself: `collect` reads
+it from its folder under `~/.orchestra/staging/`.
+
 `ask_codex` and `ask_gemini` refuse a call that names no model, so no model
 gets the work by default. The models come from `~/.orchestra/models.json`,
 which the mod rebuilds once a day from Codex's own catalogue and
@@ -47,6 +55,7 @@ which the mod rebuilds once a day from Codex's own catalogue and
 |---|---|
 | `/orchestra <task>` | Put one task to both players in parallel, compare, synthesize |
 | `/codex [model] [effort] <q>`, `/gemini [model] [effort] <q>` | Ask one player directly |
+| `/orchestra-collect <job id>` | Read the answer of a job that is running in the background |
 | `/orchestra-models [refresh]` | Show the models each player offers, or ask the CLIs again |
 | `/image [codex\|gemini\|both] <description>` | Draw an image into the current folder |
 | `/remember [global] <note>` | Add to the shared memory |
@@ -54,7 +63,7 @@ which the mod rebuilds once a day from Codex's own catalogue and
 | `/tracker` | Last 15 consultations and images, across all projects |
 | `/orchestra-pane` | Live pane: who is playing, done, failed |
 
-The model gets the same as tools: `ask_codex`, `ask_gemini`,
+The model gets the same as tools: `ask_codex`, `ask_gemini`, `collect`,
 `generate_image`, `remember`.
 
 Every player is briefed with the shared memory and the project's file list
@@ -90,6 +99,8 @@ All are environment variables, read on the machine the session runs on.
 | `ORCHESTRA_OWNER` | The name the routing instruction uses for you. Unset: "the user". |
 | `ORCHESTRA_ROUTING=off` | Leaves the standing instruction out. The tools and commands stay. |
 | `ORCHESTRA_CODEX` | Full path of the Codex executable to run in place of the one on `PATH`. |
+| `ORCHESTRA_WAIT_S` | Seconds a call waits for its answer before it hands back a job id. Unset: 120. `0`: every call comes back as a job at once. At most 540. |
+| `ORCHESTRA_MAX_MIN` | Minutes after which a job still running is stopped, with everything it started. Unset: 120. |
 
 ## Where it keeps things
 
@@ -110,14 +121,23 @@ the project's file list).
 
 ```
 hooks/register.tsx      the mod: routing section, tools, commands, pane
-hooks/node-scripts.ts   small `node -e` programs for folders, appends, image copies
+hooks/node-scripts.ts   small `node -e` programs: folders, appends, image copies, the job runner
 types/index.d.ts        Player, Model, Catalog, Performance
-tests/                  the mod run against a faked machine
+tests/                  the mod run against a faked machine; a smoke test of the real job runner
 ```
 
+- **Jobs, not awaited processes.** The engine ends any process a hook waits
+  on after ten minutes, so a consultation is never one. The mod writes
+  `job.json` and the brief into the job's staging folder and starts a
+  detached Node runner, which runs the CLI with its output in `out.txt` and
+  `err.txt` and writes `done.json` when it ends. The mod only ever waits on a
+  small script that watches for that file. A runner that dies without a
+  result is reported as lost, not left "playing".
 - **No shell injection.** Codex gets its prompt on stdin, so its argv is
-  fixed flags and safe to pass through `cmd.exe` (npm installs `.cmd` shims
-  on Windows). Antigravity takes a prompt argument, so the request is written
+  fixed flags. On Windows the runner looks a bare program name up on `PATH`
+  alone (Windows itself would start one from the project folder first), and
+  runs npm's `.cmd` shim through the shell by its full path, refusing any
+  argument the shell would read as more than a word. Antigravity takes a prompt argument, so the request is written
   to a file and `agy` is only told the file's path; it runs as a native
   binary, never through a shell.
 - **Binary files without Node in the hooks.** The hooks runtime has no Node
@@ -129,7 +149,9 @@ tests/                  the mod run against a faked machine
   polls there for up to 4 minutes.
 - **Tests fake the machine** by answering `process.run`, `fs.*`, `env.get`
   and `session.cwd` in the test kit: no credits spent. Run them with
-  `claude plugin test`.
+  `claude plugin test`. They fake the job runner too, so
+  `node tests/runner-smoke.cjs` runs the real one (add `--codex` for one
+  small real Codex call).
 - **Codex on Windows needs a short install path.** Its sandbox helper cannot
   start from a path longer than 260 characters, and a global npm install
   under winget's Node folder is 274. Then every shell command Codex tries
