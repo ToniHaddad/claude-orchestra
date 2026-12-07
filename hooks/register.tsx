@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Catalog, Model, Performance, Player } from '../types'
-import { APPEND, CODEX_MODELS, COLLECT, MKDIR } from './node-scripts'
+import { APPEND, CODEX_MODELS, COLLECT, LAUNCH, MKDIR, RUNNER, WAIT } from './node-scripts'
 
 // The orchestra: Claude conducts, in every session. A section of the system
 // prompt (ROUTING, below) tells the session's model to route each piece of
@@ -13,6 +13,14 @@ import { APPEND, CODEX_MODELS, COLLECT, MKDIR } from './node-scripts'
 // in `edit` mode it does the work itself, writing inside the project folder
 // (Codex's workspace-write sandbox, Antigravity's accept-edits mode). For images
 // each writes only into its own staging folder.
+//
+// A consultation runs as a job: a process of its own, started by a small Node
+// runner and tied to no call (the engine ends any process a hook waits on after
+// ten minutes). The call waits a short while for the answer; a player that
+// needs longer keeps working, the call hands back the job's id, and the answer
+// is read later with `collect`, from the files the runner leaves in the job's
+// staging folder. So a job has no time limit to plan around, and it outlives a
+// reload of the mod or a lost connection.
 //
 // The mod is installed for the whole account, so what it keeps lives in two places:
 //   ~/.orchestra/memory.md         account-wide notes every player is briefed with
@@ -45,7 +53,16 @@ const performances = atom({ plugin: 'orchestra', key: 'performances' } as const,
 const catalog = atom({ plugin: 'orchestra', key: 'catalog' } as const, FALLBACK)
 
 const TIMEOUT_MS = 5 * 60 * 1000
-const LONG_TIMEOUT_MS = 10 * 60 * 1000
+// How long a call waits for its answer before it hands back a job id
+// (ORCHESTRA_WAIT_S; 0 hands every call back at once), how long `collect`
+// waits when it names no time, and the most either can wait: under the ten
+// minutes the engine gives one process.
+const WAIT_S = 120
+const COLLECT_WAIT_S = 300
+const MOST_WAIT_S = 540
+// A job still running after this long is stopped (ORCHESTRA_MAX_MIN).
+const MAX_MIN = 120
+const WATCH_MS = 15_000
 const DAY_MS = 24 * 60 * 60 * 1000
 const MEMORY_CHARS = 4000
 const FILES_SHOWN = 300
@@ -104,6 +121,18 @@ function askSchema(models: Model[], isEffortInId: boolean) {
   }
 }
 
+const COLLECT_SCHEMA = {
+  type: 'object',
+  properties: {
+    job: { type: 'string', description: 'The job id an ask_codex or ask_gemini call handed back.' },
+    wait_s: {
+      type: 'number',
+      description: `Seconds to wait for a job that is still running, 0 to ${MOST_WAIT_S}; ${COLLECT_WAIT_S} when absent. A finished job answers at once.`,
+    },
+  },
+  required: ['job'],
+}
+
 const IMAGE_SCHEMA = {
   type: 'object',
   properties: {
@@ -128,7 +157,11 @@ const REMEMBER_SCHEMA = {
   required: ['note'],
 }
 
-type Answer = { isOk: boolean; text: string }
+// isPending: the player is still working and the text says how to collect.
+type Answer = { isOk: boolean; text: string; isPending?: boolean }
+// What the runner reads from a job's staging folder, and what `collect` reads
+// back when the session that started the job is gone.
+type Job = { cwd: string; tries: string[][]; stdin?: string; maxMs: number; meta: Performance }
 type Choice = { model?: string; effort?: string; isEditing?: boolean }
 
 function modelLines(models: Model[]) {
@@ -166,6 +199,7 @@ If you are Opus or another model, and the session or your brief makes you the he
 ${modelLines(models.codex).replace(/^/gm, '    ')}
   - Gemini, through mcp__orchestra__ask_gemini. Its strength is taking in a lot at once, and seeing: reading a very large set of files or long documents in one pass, judging images, layouts and visual design. It also draws images, as Codex does, through mcp__orchestra__generate_image.
 ${modelLines(models.gemini).replace(/^/gm, '    ')}
+  - A call to either waits a short while for the answer. A player that needs longer keeps working with no time limit, and the call hands back a job id: carry on with the other pieces, and when you are told the job finished, or when nothing else is left to do, read the answer with mcp__orchestra__collect. Never report a job's result before you have collected it, and never send the same request again while its job runs.
   - Each call names the \`model\` and \`effort\` that fit the piece, and a \`mode\`: \`answer\` (it reads and replies, and changes nothing) or \`edit\` (it does the work itself, writing files inside the project folder). Use \`edit\` when the piece is theirs to build. Only one writer works on a set of files at a time, and after an \`edit\` call you read what changed before you rely on it.
 
 ## Briefs, review and the report
@@ -200,10 +234,6 @@ function choose(player: Player, models: Model[], model?: string, effort?: string
 
 function mediumOf(model: Model) {
   return model.efforts.includes('medium') ? 'medium' : model.efforts[0]
-}
-
-function isSlow(effort?: string) {
-  return effort === 'xhigh' || effort === 'max' || effort === 'ultra'
 }
 
 // `agy models` prints one `id<TAB>name` per line, the effort as the id's last
@@ -429,7 +459,60 @@ async function changed($: EngineInterface, cwd: string) {
   }
 }
 
-// Runs one request past a player and records it in the pane and the tracker.
+// A number of the machine's own, as its environment variable holds it:
+// `usual` when the variable is unset or not a number, and never over `most`.
+function setting(value: string | undefined, usual: number, most: number) {
+  const raw = (value ?? '').trim()
+  const n = Number(raw)
+  return raw === '' || !Number.isFinite(n) || n < 0 ? usual : Math.min(n, most)
+}
+
+// The ways to start each CLI, in the order the runner tries them.
+async function codexTries($: EngineInterface, argv: string[]) {
+  // ORCHESTRA_CODEX: as runCodex, above. The runner finds npm's Windows shim
+  // itself, on PATH, so no shell is named here.
+  const own = await $.env.get('ORCHESTRA_CODEX')
+  if (own !== undefined && own !== '') return [[own, ...argv.slice(1)]]
+  return [argv]
+}
+
+async function agyTries($: EngineInterface, args: string[]) {
+  const local = await $.env.get('LOCALAPPDATA')
+  return [['agy', ...args], ...(local === undefined ? [] : [[`${local}\\agy\\bin\\agy.exe`, ...args]])]
+}
+
+async function jobDir($: EngineInterface, id: string) {
+  return `${await home($)}/staging/${id}`
+}
+
+// The pane's list: everything still playing, and the last 50 of the rest.
+function capped(list: Performance[]) {
+  const kept = new Set(list.filter(p => p.status !== 'playing').slice(-50))
+  return list.filter(p => p.status === 'playing' || kept.has(p))
+}
+
+// Records how a consultation ended, in the pane and, once only, the tracker:
+// whoever creates the `tracked` file in the job's folder writes the line, so
+// a job read twice, or from two sessions, is counted once.
+async function close($: EngineInterface, one: Performance, answer: Answer, endedAt: number, dir?: string) {
+  const done: Performance = {
+    ...one,
+    status: answer.isOk ? 'done' : 'failed',
+    ms: endedAt - one.startedAt,
+    note: answer.isOk ? undefined : answer.text.split('\n')[0]?.slice(0, 120),
+  }
+  await update($, performances, list => list.map(p => (p.id === one.id ? done : p)))
+  if (dir !== undefined) {
+    if (await $.fs.exists(`${dir}/tracked`).catch(() => false)) return
+    const claim = await $.fs.write(`${dir}/tracked`, 'tracked\n', { ifVersion: 0 }).catch(() => null)
+    if (claim === null || (claim !== undefined && !claim.isSet)) return
+  }
+  // The answer is worth more than its line in the tracker.
+  await track($, done).catch(() => undefined)
+}
+
+// Starts one request with a player as a job, records it in the pane, and
+// waits a short while for the answer.
 async function consult(
   $: EngineInterface,
   id: string,
@@ -440,7 +523,6 @@ async function consult(
 ): Promise<Answer> {
   const project = await root($, cwd)
   const { model, effort, isEditing = false } = choice
-  const timeoutMs = isEditing || isSlow(effort) ? LONG_TIMEOUT_MS : TIMEOUT_MS
   const one: Performance = {
     id,
     player,
@@ -448,18 +530,22 @@ async function consult(
     prompt,
     status: 'playing',
     startedAt: Date.now(),
+    cwd: project,
     ...(model === undefined ? {} : { model }),
     ...(effort === undefined ? {} : { effort }),
   }
-  await update($, performances, list => [...list, one].slice(-50))
+  await update($, performances, list => capped([...list, one]))
 
-  let answer: Answer
   try {
-    const text = await brief($, prompt, project, isEditing)
-    let run
+    // The brief goes in a file, so no text of the request is ever on a
+    // command line: Codex reads it as its standard input, Antigravity is
+    // told to read it.
+    const dir = await staging($, id)
+    await $.fs.write(`${dir}/request.md`, await brief($, prompt, project, isEditing))
+    let tries: string[][]
     if (player === 'codex') {
       // Model and effort come from the catalogue (plain ids), never from the request's text.
-      const argv = [
+      tries = await codexTries($, [
         'codex',
         'exec',
         '--sandbox',
@@ -468,16 +554,12 @@ async function consult(
         ...(model === undefined ? [] : ['-m', model]),
         ...(effort === undefined ? [] : ['-c', `model_reasoning_effort=${effort}`]),
         '-',
-      ]
-      run = await runCodex($, argv, { cwd: project, stdin: text, timeoutMs })
+      ])
     } else {
-      // The brief goes in a file, so no text of the request is ever on a
-      // command line. Plan mode keeps agy from editing, and only holds while
-      // slash commands are left on (the fixed ask below starts with no slash).
-      const dir = await staging($, id)
-      await $.fs.write(`${dir}/request.md`, text)
+      // Plan mode keeps agy from editing, and only holds while slash commands
+      // are left on (the fixed ask below starts with no slash).
       const ask = `Read the file ${dir}/request.md and answer the request in it. Reply with the answer only.`
-      const args = [
+      tries = await agyTries($, [
         ...(model === undefined ? [] : ['--model', effort === undefined ? model : `${model}-${effort}`]),
         '--mode',
         isEditing ? 'accept-edits' : 'plan',
@@ -486,32 +568,146 @@ async function consult(
         ...(isEditing ? ['--disable-slash-commands'] : []),
         '-p',
         ask,
-      ]
-      run = await runAgy($, args, { cwd: project, timeoutMs })
+      ])
     }
-    const out = run.stdout.trim()
-    const after = isEditing && run.exitCode === 0 && out !== '' ? await changed($, project) : ''
-    answer =
-      run.exitCode === 0 && out !== ''
-        ? { isOk: true, text: after === '' ? out : `${out}\n\n${after}` }
-        : {
-            isOk: false,
-            text: `${player} failed (exit ${run.exitCode}). If it is not installed: ${INSTALL[player]}.\n\n${run.stderr.trim().slice(-2000)}`,
-          }
+    const job: Job = {
+      cwd: project,
+      tries,
+      ...(player === 'codex' ? { stdin: 'request.md' } : {}),
+      maxMs: Math.max(1, setting(await $.env.get('ORCHESTRA_MAX_MIN'), MAX_MIN, 24 * 60)) * 60_000,
+      meta: one,
+    }
+    await $.fs.write(`${dir}/job.json`, JSON.stringify(job, null, 2) + '\n')
+    const started = await node($, LAUNCH, [dir, RUNNER])
+    if (started.exitCode !== 0) throw new Error(started.stderr.trim().slice(-500) || 'the background runner did not start')
   } catch (error) {
     const why = error instanceof Error ? error.message : String(error)
-    answer = { isOk: false, text: `${player} could not be started: ${why}\nTo install it: ${INSTALL[player]}.` }
+    const answer = { isOk: false, text: `${player} could not be started: ${why}\nTo install it: ${INSTALL[player]}.` }
+    await close($, one, answer, Date.now())
+    return answer
+  }
+  return outcome($, one, setting(await $.env.get('ORCHESTRA_WAIT_S'), WAIT_S, MOST_WAIT_S))
+}
+
+// Jobs whose end is being read now, so that two readers of one job (the watch
+// and a `collect`, or two collects) share one reading.
+const closing = new Map<string, Promise<Answer>>()
+
+// Waits up to `waitS` seconds for a job, then reads how it ended from its
+// folder. A job still running is handed back as pending, and stays running.
+async function outcome($: EngineInterface, one: Performance, waitS: number): Promise<Answer> {
+  const dir = await jobDir($, one.id)
+  const state = await node($, WAIT, [dir, String(waitS)], waitS * 1000 + 30_000).then(
+    run => run.stdout.trim(),
+    () => '',
+  )
+  const reading = closing.get(one.id) ?? readEnd($, one, dir, state === 'lost')
+  closing.set(one.id, reading)
+  try {
+    return await reading
+  } finally {
+    closing.delete(one.id)
+  }
+}
+
+async function readEnd($: EngineInterface, one: Performance, dir: string, isLost: boolean): Promise<Answer> {
+  const { player } = one
+  const ended = await readText($, `${dir}/done.json`)
+  if (ended === '' && !isLost) {
+    await update($, performances, list => list.map(p => (p.id === one.id && p.status === 'playing' ? { ...p, isBackground: true } : p)))
+    const minutes = Math.max(1, Math.round((Date.now() - one.startedAt) / 60_000))
+    return {
+      isOk: true,
+      isPending: true,
+      text: `${who(player, one)} is still working after about ${minutes} min and keeps running in the background as job ${one.id}. Carry on with other work: you are told when it finishes. Then, or to wait for it now, call mcp__orchestra__collect with job "${one.id}". Do not send the same request again.`,
+    }
   }
 
-  const done: Performance = {
-    ...one,
-    status: answer.isOk ? 'done' : 'failed',
-    ms: Date.now() - one.startedAt,
-    note: answer.isOk ? undefined : answer.text.split('\n')[0]?.slice(0, 120),
+  let done: { exitCode?: number; note?: string; endedAt?: number } = {}
+  try {
+    done = JSON.parse(ended) as typeof done
+  } catch {
+    // no result, or a torn one: read as a failure below
   }
-  await update($, performances, list => list.map(p => (p.id === id ? done : p)))
-  await track($, done)
+  const out = (await readText($, `${dir}/out.txt`)).trim()
+  const err = (await readText($, `${dir}/err.txt`)).trim().slice(-2000)
+  const note = done.note === undefined || done.note === '' ? '' : ` ${done.note}`
+  const written = out.slice(-2000) || err || '(nothing)'
+  let answer: Answer
+  if (ended === '') {
+    answer = {
+      isOk: false,
+      text: `${player}'s job ${one.id} ended without a result: the process running it is gone (the machine restarted, or it was stopped). Send the request again if it is still needed. What it wrote before then:\n\n${written}`,
+    }
+  } else if (done.exitCode === 0 && out !== '') {
+    const after = one.kind === 'edit' ? await changed($, one.cwd ?? (await root($))) : ''
+    answer = { isOk: true, text: after === '' ? out : `${out}\n\n${after}` }
+  } else if (done.exitCode === 127) {
+    answer = { isOk: false, text: `${player} could not be started:${note}\nTo install it: ${INSTALL[player]}.` }
+  } else if (done.exitCode === 124) {
+    answer = { isOk: false, text: `${player} was${note} (ORCHESTRA_MAX_MIN sets the limit). What it wrote before then:\n\n${written}` }
+  } else {
+    answer = {
+      isOk: false,
+      text: `${player} failed (exit ${done.exitCode ?? 'unknown'}).${note} If it is not installed: ${INSTALL[player]}.\n\n${err}`,
+    }
+  }
+  await close($, one, answer, done.endedAt ?? Date.now(), dir)
   return answer
+}
+
+// How many `collect` calls are waiting on each job now: the watch leaves those
+// jobs to them. And the jobs whose notice is on its way.
+const collecting = new Map<string, number>()
+const noticing = new Set<string>()
+let ticks = 0
+
+// Notices when a job nobody is waiting on has ended, and tells the session,
+// so a quiet session wakes and reads the answer. The answer itself is never
+// put in the prompt: the model reads it as a tool result, through `collect`.
+// A job is watched once its call handed it back, or once it has outlived the
+// longest wait a call can make (the call that started it is gone: a reload).
+async function watch($: EngineInterface) {
+  // The file check is cheap and runs every time; every fourth time each job
+  // is asked after properly, which also finds one whose runner has died.
+  const isAsking = ticks++ % 4 === 0
+  const orphanedBefore = Date.now() - (MOST_WAIT_S + 60) * 1000
+  const watched = (await read($, performances)).filter(
+    p => p.status === 'playing' && p.kind !== 'image' && (p.isBackground === true || p.startedAt < orphanedBefore),
+  )
+  for (const one of watched) {
+    if (collecting.has(one.id)) continue
+    if (!isAsking && !(await $.fs.exists(`${await jobDir($, one.id)}/done.json`).catch(() => false))) continue
+    const answer = await outcome($, one, 0)
+    if (answer.isPending === true || collecting.has(one.id)) continue
+    await update($, performances, list => list.map(p => (p.id === one.id ? { ...p, notice: 'due' as const } : p)))
+  }
+
+  // A notice stays due until a prompt carrying it has entered the session: one
+  // that was dropped (the person interrupted) is sent again next time.
+  for (const one of (await read($, performances)).filter(p => p.notice === 'due' && !noticing.has(p.id))) {
+    noticing.add(one.id)
+    try {
+      const sent = await $.prompt.submit({
+        text: `Orchestra: ${who(one.player, one)} has ${one.status === 'done' ? 'finished' : 'failed'} job ${one.id}. Read its answer with mcp__orchestra__collect (job "${one.id}"), review it, and carry on with the piece it was for.`,
+      })
+      if (sent.drop === undefined) await noticed($, one.id)
+    } catch {
+      // not sent: it stays due
+    } finally {
+      noticing.delete(one.id)
+    }
+  }
+}
+
+async function noticed($: EngineInterface, id: string) {
+  await update($, performances, list =>
+    list.map(p => {
+      if (p.id !== id || p.notice === undefined) return p
+      const { notice: _, ...rest } = p
+      return rest
+    }),
+  )
 }
 
 // Has a player draw an image and copies it into the folder asked for.
@@ -524,7 +720,7 @@ async function draw(
   folder?: string,
 ): Promise<Answer> {
   const one: Performance = { id, player, kind: 'image', prompt: description, status: 'playing', startedAt: Date.now() }
-  await update($, performances, list => [...list, one].slice(-50))
+  await update($, performances, list => capped([...list, one]))
   const name = slug(filename ?? description)
 
   let answer: Answer
@@ -565,7 +761,7 @@ async function draw(
   return answer
 }
 
-function who(player: Player, choice: Choice) {
+function who(player: Player, choice: { model?: string; effort?: string }) {
   const on = [choice.model, choice.effort].filter(part => part !== undefined).join(', ')
   return on === '' ? player : `${player} (${on})`
 }
@@ -593,9 +789,40 @@ async function play($: EngineInterface, e: { tool_use_id: string; [argument: str
   const picked = choose(player, (await read($, catalog))[player], model, effort)
   if ('deny' in picked) return { deny: picked.deny }
   const choice: Choice = { ...picked, isEditing: e.mode === 'edit' }
-  const answer = await consult($, e.tool_use_id, player, prompt, cwd, choice)
-  if (!answer.isOk) return { result: answer.text }
-  return { result: `${who(player, choice)} ${choice.isEditing ? 'did the work and reports' : 'says'}:\n\n${answer.text}` }
+  const answer = await consult($, newId(player), player, prompt, cwd, choice)
+  return { result: said(player, choice, choice.isEditing === true, answer) }
+}
+
+// What the model reads back from a consultation.
+function said(player: Player, choice: { model?: string; effort?: string }, isEditing: boolean, answer: Answer) {
+  if (!answer.isOk || answer.isPending === true) return answer.text
+  return `${who(player, choice)} ${isEditing ? 'did the work and reports' : 'says'}:\n\n${answer.text}`
+}
+
+// Reads the answer of a job, waiting for it if it is still running. A job the
+// session no longer knows is read from its folder.
+async function collect($: EngineInterface, id: string, waitS: number): Promise<string> {
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return 'job is the id an ask_codex or ask_gemini call handed back.'
+  let one = (await read($, performances)).find(p => p.id === id && p.kind !== 'image')
+  if (one === undefined) {
+    try {
+      // The id asked for names the folder, whatever the file says.
+      one = { ...(JSON.parse(await readText($, `${await jobDir($, id)}/job.json`)) as Job).meta, id }
+    } catch {
+      // no such job
+    }
+  }
+  if (one === undefined || (one.player !== 'codex' && one.player !== 'gemini')) return `No job "${id}" is known on this machine.`
+  collecting.set(id, (collecting.get(id) ?? 0) + 1)
+  try {
+    const answer = await outcome($, one, waitS)
+    if (answer.isPending !== true) await noticed($, id)
+    return said(one.player, one, one.kind === 'edit', answer)
+  } finally {
+    const left = (collecting.get(id) ?? 1) - 1
+    if (left > 0) collecting.set(id, left)
+    else collecting.delete(id)
+  }
 }
 
 async function paint($: EngineInterface, e: { tool_use_id: string; [argument: string]: unknown }) {
@@ -644,6 +871,13 @@ async function trackerTable($: EngineInterface) {
   ].join('\n')
 }
 
+// What a slash command shows the person. They cannot call a tool, so a job
+// still running names the command that reads it.
+function aloud(player: Player, choice: Choice, answer: Answer) {
+  if (answer.isPending === true) return answer.text.replace(/call mcp__orchestra__collect with job "([^"]+)"/, 'run /orchestra-collect $1')
+  return answer.isOk ? `**${who(player, choice)}:**\n\n${answer.text}` : answer.text
+}
+
 function newId(prefix: string) {
   return `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
 }
@@ -655,15 +889,22 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'ask_codex',
       description:
-        "Consult OpenAI Codex (local `codex` CLI, read-only sandbox) on the model and effort you choose for this request: a review, a second opinion, a diagnosis or an alternative implementation. It is briefed with the shared memory and the project file list and can read the project's files. In answer mode it only replies; in edit mode it does the work in the project folder and reports what it changed.",
+        "Consult OpenAI Codex (local `codex` CLI, read-only sandbox) on the model and effort you choose for this request: a review, a second opinion, a diagnosis or an alternative implementation. It is briefed with the shared memory and the project file list and can read the project's files. In answer mode it only replies; in edit mode it does the work in the project folder and reports what it changed. A run that outlasts a short wait keeps going and comes back as a job id, read later with collect.",
       inputSchema: askSchema(models.codex, false),
       isDeferred: false,
     })
     await $.tool.register({
       name: 'ask_gemini',
       description:
-        "Consult Google Gemini (local Antigravity `agy` CLI, plan mode) on the model and effort you choose for this request: a second opinion, a review, a design critique, or a long-context read of many files. It is briefed with the shared memory and the project file list and can read the project's files. In answer mode it only replies; in edit mode it does the work in the project folder and reports what it changed.",
+        "Consult Google Gemini (local Antigravity `agy` CLI, plan mode) on the model and effort you choose for this request: a second opinion, a review, a design critique, or a long-context read of many files. It is briefed with the shared memory and the project file list and can read the project's files. In answer mode it only replies; in edit mode it does the work in the project folder and reports what it changed. A run that outlasts a short wait keeps going and comes back as a job id, read later with collect.",
       inputSchema: askSchema(models.gemini, true),
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'collect',
+      description:
+        'Read the answer of a Codex or Gemini job: one that an ask_codex or ask_gemini call handed back as a job id because the player needed longer. A finished job answers at once; one still running is waited for, up to wait_s seconds, and stays running if that is not enough.',
+      inputSchema: COLLECT_SCHEMA,
       isDeferred: false,
     })
     await $.tool.register({
@@ -706,6 +947,11 @@ export const register: Register = on => {
       description: "Add a note to the orchestra's shared memory",
       argumentHint: '[global] <note>',
     })
+    await $.command.register({
+      name: 'orchestra-collect',
+      description: 'Read the answer of a Codex or Gemini job that is running in the background',
+      argumentHint: '<job id>',
+    })
     await $.command.register({ name: 'orchestra-memory', description: "Show the orchestra's shared memory" })
     await $.command.register({ name: 'tracker', description: 'Show the last consultations and images' })
     await $.command.register({
@@ -714,6 +960,8 @@ export const register: Register = on => {
       argumentHint: '[refresh]',
     })
     await seedFromTracker($)
+    // Jobs outlive the call that started them: this is what notices their end.
+    $.clock.every(WATCH_MS, () => void watch($).catch(() => undefined))
     return next(e)
   })
 
@@ -736,6 +984,10 @@ export const register: Register = on => {
     .catch(() => ({ result: 'codex did not answer in time or the orchestra mod failed; carry on without it.' }))
   on('tool.call', { tool: 'mcp__orchestra__ask_gemini' }, ($, e) => play($, e, 'gemini'))
     .catch(() => ({ result: 'gemini did not answer in time or the orchestra mod failed; carry on without it.' }))
+  on('tool.call', { tool: 'mcp__orchestra__collect' }, async ($, e) => {
+    const waitS = typeof e.wait_s === 'number' && Number.isFinite(e.wait_s) ? Math.min(Math.max(0, e.wait_s), MOST_WAIT_S) : COLLECT_WAIT_S
+    return { result: await collect($, String(e.job ?? '').trim(), waitS) }
+  }).catch(() => ({ result: 'The job could not be read; call collect again.' }))
   on('tool.call', { tool: 'mcp__orchestra__generate_image' }, ($, e) => paint($, e))
     .catch(() => ({ result: 'The image request failed inside the orchestra mod.' }))
   on('tool.call', { tool: 'mcp__orchestra__remember' }, async ($, e) => {
@@ -772,14 +1024,20 @@ export const register: Register = on => {
     const { question, choice } = await direct($, 'codex', e.args)
     if (question === '') return { text: 'Usage: /codex [model] [effort] <question>' }
     const answer = await consult($, newId('codex'), 'codex', question, undefined, choice)
-    return { text: answer.isOk ? `**${who('codex', choice)}:**\n\n${answer.text}` : answer.text }
+    return { text: aloud('codex', choice, answer) }
   })
 
   on('command.run', { command: 'gemini' }, async ($, e) => {
     const { question, choice } = await direct($, 'gemini', e.args)
     if (question === '') return { text: 'Usage: /gemini [model] [effort] <question>' }
     const answer = await consult($, newId('gemini'), 'gemini', question, undefined, choice)
-    return { text: answer.isOk ? `**${who('gemini', choice)}:**\n\n${answer.text}` : answer.text }
+    return { text: aloud('gemini', choice, answer) }
+  })
+
+  on('command.run', { command: 'orchestra-collect' }, async ($, e) => {
+    const id = e.args.trim()
+    if (id === '') return { text: 'Usage: /orchestra-collect <job id>' }
+    return { text: await collect($, id, COLLECT_WAIT_S) }
   })
 
   on('command.run', { command: 'image' }, async ($, e) => {

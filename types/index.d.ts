@@ -30,6 +30,12 @@ export type Performance = {
   ms?: number
   note?: string
   output?: string
+  // The folder a consultation runs in, for the list of what an edit changed.
+  cwd?: string
+  // True once the call that started it handed back a job id and stopped waiting.
+  isBackground?: boolean
+  // 'due' from when a handed-back job ends until the session has been told.
+  notice?: 'due'
 }
 
 declare module 'claude-code' {

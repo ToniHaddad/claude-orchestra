@@ -1,6 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
+import { LAUNCH, WAIT } from '../hooks/node-scripts'
+
 const ok = (stdout: string) => ({
   value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
 })
@@ -17,25 +19,89 @@ const session = (tools: string[]) => ({
 
 type Run = { argv: readonly string[]; stdin?: string; cwd?: string }
 
-// A fake machine: a project with two files, an empty memory, and CLIs that
-// answer from `answers`. Every process the mod starts is recorded in `runs`.
-function fakeMachine(on: On, answers: Record<string, string>, env: Record<string, string> = {}) {
+const STAGING = 'C:/Users/user/.orchestra/staging'
+
+// A fake machine: a project with two files, an empty memory, files kept in
+// `files`, and CLIs that answer from `answers`. Every process the mod starts
+// is recorded in `runs`, and so is every command a job tries, as the runner
+// would start it. A program named in `slow` keeps working until `finish`.
+function fakeMachine(on: On, answers: Record<string, string>, env: Record<string, string> = {}, slow: string[] = []) {
   const runs: Run[] = []
+  // The engine hands a hook each path in the host's own spelling, so the
+  // files are kept under one: forward slashes.
+  const files = new (class extends Map<string, string> {
+    override get(path: string) {
+      return super.get(path.replaceAll('\\', '/'))
+    }
+    override has(path: string) {
+      return super.has(path.replaceAll('\\', '/'))
+    }
+    override set(path: string, text: string) {
+      return super.set(path.replaceAll('\\', '/'), text)
+    }
+  })()
+  // Every prompt the mod submits, and how many of the next ones are dropped.
+  const prompts: string[] = []
+  let dropped = 0
+  const working = new Map<string, string>()
+  // Job folders whose runner has died without a result.
+  const dead = new Set<string>()
+  const end = (dir: string, exitCode: number, out: string, note = '') => {
+    files.set(`${dir}/out.txt`, out)
+    files.set(`${dir}/done.json`, JSON.stringify({ exitCode, note, endedAt: Date.now() }))
+  }
+  // What the runner does with a job folder.
+  const launch = (dir: string) => {
+    const job = JSON.parse(files.get(`${dir}/job.json`) ?? '{}') as { cwd: string; tries: string[][]; stdin?: string }
+    for (const argv of job.tries) {
+      const program = argv[0] ?? ''
+      runs.push({ argv, cwd: job.cwd, ...(job.stdin === undefined ? {} : { stdin: files.get(`${dir}/${job.stdin}`) }) })
+      const answer = answers[program]
+      if (answer === undefined) continue
+      if (slow.includes(program)) working.set(dir, answer)
+      else end(dir, 0, answer)
+      return
+    }
+    end(dir, 127, '', 'spawn ENOENT')
+  }
   on('session.cwd', () => ({ value: 'C:/work/project' }))
   on('env.get', ($, e) => ({ value: e.name === 'USERPROFILE' ? 'C:/Users/user' : env[e.name] }))
-  on('fs.exists', () => ({ value: false }))
+  on('fs.exists', ($, e) => ({ value: files.has(e.path) }))
+  on('fs.read', ($, e) => ({ value: files.get(e.path) ?? '' }))
+  on('fs.write', ($, e) => {
+    if (e.ifVersion === 0 && files.has(e.path)) return { value: { isSet: false, version: 1 } }
+    files.set(e.path, e.text)
+    return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: 1 } }
+  })
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude.', scope: 'shared' }] }))
-  on('fs.write', () => ({ value: undefined }))
+  on('prompt.submit', ($, e) => {
+    prompts.push(e.text)
+    return dropped-- > 0 ? { drop: 'interrupted' } : { text: e.text }
+  })
   on('process.run', ($, e) => {
     runs.push({ argv: e.argv, stdin: e.init?.stdin, cwd: e.init?.cwd })
     const program = e.argv[0] ?? ''
     if (program === 'git') return ok('README.md\nsrc/app.py\n')
+    if (program === 'node' && e.argv[2] === LAUNCH) {
+      launch(e.argv[3] ?? '')
+      return ok('')
+    }
+    if (program === 'node' && e.argv[2] === WAIT) {
+      const dir = e.argv[3] ?? ''
+      return ok(files.has(`${dir}/done.json`) ? 'done\n' : dead.has(dir.replaceAll('\\', '/')) || !files.has(`${dir}/job.json`) ? 'lost\n' : 'playing\n')
+    }
     if (program === 'node') return ok(answers.node ?? '')
     const answer = answers[program]
     return answer === undefined ? { deny: `${program}: command not found` } : ok(answer)
   })
-  return runs
+  const finish = () => {
+    for (const [dir, answer] of working) end(dir, 0, answer)
+    working.clear()
+  }
+  return Object.assign(runs, { files, prompts, finish, dead, drop: (count: number) => void (dropped = count) })
 }
+
+const tracked = (runs: Run[]) => runs.filter(r => r.argv[0] === 'node' && r.argv[3]?.endsWith('tracker.jsonl'))
 
 test('ask_codex briefs Codex on stdin with the file list and returns its answer', async ($, on) => {
   const runs = fakeMachine(on, { codex: 'Use a dict.\n' })
@@ -196,6 +262,8 @@ test('every session that can delegate reads the routing instruction', async ($, 
   expect(routing?.text).toContain('Call one only when the piece needs what that player is best at')
   expect(routing?.text).toContain('gpt-6-astra')
   expect(routing?.text).toContain('gemini-4-hydrogen')
+  expect(routing?.text).toContain('the call hands back a job id')
+  expect(routing?.text).toContain('Never report a job\'s result before you have collected it')
   expect(composed.sections[composed.sections.length - 1]?.id).toBe('orchestra:routing')
 })
 
@@ -283,4 +351,152 @@ test('ORCHESTRA_CODEX names the Codex executable to run', async ($, on) => {
 
   expect(ran.result).toBe('codex (gpt-6-luna) says:\n\nok')
   expect(runs.some(r => r.argv[0] === 'C:/cx/codex.exe' && r.argv[1] === 'exec')).toBe(true)
+})
+
+test('a player that needs longer than the wait is handed back as a job, and collect reads its answer', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'The race is in the cache.\n' }, {}, ['codex'])
+
+  const asked = await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't20', prompt: 'Find the race', model: 'gpt-6-astra', effort: 'max' })
+
+  const id = /as job (codex-[a-z0-9]+)\./.exec(String(asked.result))?.[1] ?? ''
+  expect(id).not.toBe('')
+  expect(String(asked.result)).toContain('codex (gpt-6-astra, max) is still working')
+  expect(String(asked.result)).toContain(`call mcp__orchestra__collect with job "${id}"`)
+  expect(tracked(runs).length).toBe(0)
+
+  const early = await $.tool.call({ tool: 'mcp__orchestra__collect', tool_use_id: 't21', job: id, wait_s: 1 })
+  expect(String(early.result)).toContain('is still working')
+
+  runs.finish()
+  const read = await $.tool.call({ tool: 'mcp__orchestra__collect', tool_use_id: 't22', job: id })
+  const again = await $.tool.call({ tool: 'mcp__orchestra__collect', tool_use_id: 't23', job: id })
+
+  expect(read.result).toBe('codex (gpt-6-astra, max) says:\n\nThe race is in the cache.')
+  expect(again.result).toBe(read.result)
+  expect(tracked(runs).length).toBe(1)
+  expect(JSON.parse(tracked(runs)[0]?.argv[4] ?? '{}')).toMatchObject({ id, status: 'done', effort: 'max' })
+})
+
+test('no process the mod waits on is the player itself, so no call can time a player out', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'ok', agy: 'ok' })
+
+  await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't24', prompt: 'hi', model: 'gpt-6-luna' })
+  await $.tool.call({ tool: 'mcp__orchestra__ask_gemini', tool_use_id: 't25', prompt: 'hi', model: 'gemini-3.8-flash' })
+
+  const jobs = [...runs.files.keys()].filter(path => path.endsWith('/job.json'))
+  expect(jobs.length).toBe(2)
+  expect(jobs.every(path => path.startsWith(`${STAGING}/`))).toBe(true)
+  expect(runs.filter(r => r.argv[0] === 'node' && r.argv[2] === LAUNCH).length).toBe(2)
+})
+
+test('ORCHESTRA_WAIT_S=0 hands every call back at once', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'ok' }, { ORCHESTRA_WAIT_S: '0' }, ['codex'])
+
+  const asked = await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't26', prompt: 'hi', model: 'gpt-6-luna' })
+
+  expect(String(asked.result)).toContain('keeps running in the background as job codex-')
+  expect(runs.find(r => r.argv[0] === 'node' && r.argv[2] === WAIT)?.argv[4]).toBe('0')
+})
+
+test('collect reads a job that another session started, from its folder', async ($, on) => {
+  const runs = fakeMachine(on, {})
+  const dir = `${STAGING}/gemini-abc123`
+  const meta = { id: 'gemini-abc123', player: 'gemini', kind: 'ask', prompt: 'Critique it', status: 'playing', startedAt: 1000, model: 'gemini-4-hydrogen', effort: 'high' }
+  runs.files.set(`${dir}/job.json`, JSON.stringify({ cwd: 'C:/work/project', tries: [], maxMs: 1, meta }))
+  runs.files.set(`${dir}/out.txt`, 'Too many fonts.\n')
+  runs.files.set(`${dir}/done.json`, JSON.stringify({ exitCode: 0, note: '', endedAt: 61_000 }))
+
+  const read = await $.tool.call({ tool: 'mcp__orchestra__collect', tool_use_id: 't27', job: 'gemini-abc123' })
+
+  expect(read.result).toBe('gemini (gemini-4-hydrogen, high) says:\n\nToo many fonts.')
+  expect(JSON.parse(tracked(runs)[0]?.argv[4] ?? '{}')).toMatchObject({ id: 'gemini-abc123', status: 'done', ms: 60_000 })
+})
+
+test('collect refuses an id that is not a job name, and says when it knows no such job', async ($, on) => {
+  const runs = fakeMachine(on, {})
+
+  const outside = await $.tool.call({ tool: 'mcp__orchestra__collect', tool_use_id: 't28', job: '../../memory' })
+  const unknown = await $.tool.call({ tool: 'mcp__orchestra__collect', tool_use_id: 't29', job: 'codex-nope', wait_s: 0 })
+
+  expect(String(outside.result)).toContain('job is the id')
+  expect(unknown.result).toBe('No job "codex-nope" is known on this machine.')
+  expect(runs.length).toBe(0)
+
+  // The id asked for names the folder: a job file cannot point the read elsewhere.
+  const meta = { id: '../../elsewhere', player: 'codex', kind: 'ask', prompt: 'hi', status: 'playing', startedAt: 0 }
+  runs.files.set(`${STAGING}/codex-odd/job.json`, JSON.stringify({ cwd: 'C:/work/project', tries: [], maxMs: 1, meta }))
+  runs.files.set(`${STAGING}/codex-odd/out.txt`, 'From its own folder.')
+  runs.files.set(`${STAGING}/codex-odd/done.json`, JSON.stringify({ exitCode: 0, endedAt: 5 }))
+  const odd = await $.tool.call({ tool: 'mcp__orchestra__collect', tool_use_id: 't29b', job: 'codex-odd' })
+  expect(odd.result).toBe('codex says:\n\nFrom its own folder.')
+})
+
+test('a job stopped at the limit says so and keeps what was written', async ($, on) => {
+  const runs = fakeMachine(on, {})
+  const dir = `${STAGING}/codex-long1`
+  const meta = { id: 'codex-long1', player: 'codex', kind: 'edit', prompt: 'Port it', status: 'playing', startedAt: 0 }
+  runs.files.set(`${dir}/job.json`, JSON.stringify({ cwd: 'C:/work/project', tries: [], maxMs: 1, meta }))
+  runs.files.set(`${dir}/out.txt`, 'Ported src/app.py so far.')
+  runs.files.set(`${dir}/done.json`, JSON.stringify({ exitCode: 124, note: 'stopped after 120 minutes', endedAt: 5 }))
+
+  const read = await $.tool.call({ tool: 'mcp__orchestra__collect', tool_use_id: 't30', job: 'codex-long1' })
+
+  expect(String(read.result)).toContain('codex was stopped after 120 minutes (ORCHESTRA_MAX_MIN sets the limit)')
+  expect(String(read.result)).toContain('Ported src/app.py so far.')
+})
+
+test('the session is told when a handed-back job ends, without the answer in the prompt', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'SECRET ANSWER' }, {}, ['codex'])
+  on('tool.register', () => ({ value: undefined }))
+  on('command.register', ($, e) => ({ value: { command: e.name } }))
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  let periods = 0
+  const ticksAllowed = 1
+  on('clock.every', () => (periods++ < ticksAllowed ? { value: undefined } : { deny: 'enough periods' }))
+
+  const asked = await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't31', prompt: 'hi', model: 'gpt-6-luna' })
+  const id = /as job (codex-[a-z0-9]+)\./.exec(String(asked.result))?.[1] ?? ''
+  runs.finish()
+  await $.session.start({ cwd: 'C:/work/project', surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 50 && runs.prompts.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
+
+  expect(runs.prompts.length).toBe(1)
+  expect(runs.prompts[0]).toContain(`codex (gpt-6-luna) has finished job ${id}`)
+  expect(runs.prompts[0]).toContain('mcp__orchestra__collect')
+  expect(runs.prompts[0]).not.toContain('SECRET ANSWER')
+})
+
+test('a job whose runner died is reported as lost, not left playing', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'never written' }, {}, ['codex'])
+
+  const asked = await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't32', prompt: 'hi', model: 'gpt-6-luna' })
+  const id = /as job (codex-[a-z0-9]+)\./.exec(String(asked.result))?.[1] ?? ''
+  runs.dead.add(`${STAGING}/${id}`)
+  runs.files.set(`${STAGING}/${id}/out.txt`, 'Half an answer')
+  const read = await $.tool.call({ tool: 'mcp__orchestra__collect', tool_use_id: 't33', job: id })
+
+  expect(String(read.result)).toContain(`codex's job ${id} ended without a result`)
+  expect(String(read.result)).toContain('Half an answer')
+  expect(JSON.parse(tracked(runs)[0]?.argv[4] ?? '{}')).toMatchObject({ id, status: 'failed' })
+})
+
+test('a notice that was dropped is sent again, and one job is tracked once however it is read', async ($, on) => {
+  const runs = fakeMachine(on, { agy: 'Done.' }, {}, ['agy'])
+  on('tool.register', () => ({ value: undefined }))
+  on('command.register', ($, e) => ({ value: { command: e.name } }))
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  let periods = 0
+  on('clock.every', () => (periods++ < 2 ? { value: undefined } : { deny: 'enough periods' }))
+  runs.drop(1)
+
+  const asked = await $.tool.call({ tool: 'mcp__orchestra__ask_gemini', tool_use_id: 't34', prompt: 'hi', model: 'gemini-3.8-flash' })
+  const id = /as job (gemini-[a-z0-9]+)\./.exec(String(asked.result))?.[1] ?? ''
+  runs.finish()
+  await $.session.start({ cwd: 'C:/work/project', surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 100 && runs.prompts.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  await $.tool.call({ tool: 'mcp__orchestra__collect', tool_use_id: 't35', job: id })
+
+  expect(runs.prompts.length).toBe(2)
+  expect(runs.prompts[1]).toBe(runs.prompts[0])
+  expect(tracked(runs).length).toBe(1)
 })
