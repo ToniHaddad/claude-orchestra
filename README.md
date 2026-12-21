@@ -44,6 +44,15 @@ ends the session is told, and `collect` reads the answer. A job outlives a
 reload of the mod, a lost connection and the session itself: `collect` reads
 it from its folder under `~/.orchestra/staging/`.
 
+Installed skills reach every player. Before briefing a piece the head looks
+for a skill that fits it. A Claude subagent loads the skill itself, by name.
+Codex and Gemini cannot load skills, so a call to either takes `skills`: up to
+three installed skill names (`name` or `plugin:name`). The mod finds each one
+in `~/.claude/skills`, the project's `.claude/skills` and the installed
+plugins, and puts its SKILL.md (up to 12,000 characters) and its folder into
+the brief, under "Skills for this piece". Names only, never paths: an unknown
+name is refused with the closest installed ones.
+
 `ask_codex` and `ask_gemini` refuse a call that names no model, so no model
 gets the work by default. The models come from `~/.orchestra/models.json`,
 which the mod rebuilds once a day from Codex's own catalogue and
@@ -121,8 +130,8 @@ the project's file list).
 
 ```
 hooks/register.tsx      the mod: routing section, tools, commands, pane
-hooks/node-scripts.ts   small `node -e` programs: folders, appends, image copies, the job runner
-types/index.d.ts        Player, Model, Catalog, Performance
+hooks/node-scripts.ts   small `node -e` programs: folders, appends, image copies, the skills index, the job runner
+types/index.d.ts        Player, Model, Catalog, Skill, Performance
 tests/                  the mod run against a faked machine; a smoke test of the real job runner
 ```
 

@@ -1,8 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Catalog, Model, Performance, Player } from '../types'
-import { APPEND, CODEX_MODELS, COLLECT, LAUNCH, MKDIR, RUNNER, WAIT } from './node-scripts'
+import type { Catalog, Model, Performance, Player, Skill } from '../types'
+import { APPEND, CODEX_MODELS, COLLECT, LAUNCH, MKDIR, RUNNER, SKILLS, WAIT } from './node-scripts'
 
 // The orchestra: Claude conducts, in every session. A section of the system
 // prompt (ROUTING, below) tells the session's model to route each piece of
@@ -66,6 +66,11 @@ const WATCH_MS = 15_000
 const DAY_MS = 24 * 60 * 60 * 1000
 const MEMORY_CHARS = 4000
 const FILES_SHOWN = 300
+// The most skills one call may carry, and how much of each SKILL.md the brief holds.
+const MOST_SKILLS = 3
+const SKILL_CHARS = 12_000
+// A skill is asked for by name only (`name` or `plugin:name`), never by path.
+const SKILL_NAME = /^[A-Za-z0-9_-]{1,80}(:[A-Za-z0-9_-]{1,80})?$/
 
 // The model a slash command runs on when the person names none: the first of
 // these the catalogue holds.
@@ -116,6 +121,11 @@ function askSchema(models: Model[], isEffortInId: boolean) {
         type: 'string',
         description: 'Project folder the player works in; defaults to the session directory.',
       },
+      skills: {
+        type: 'array',
+        items: { type: 'string' },
+        description: `Installed skills whose instructions the player should follow for this piece, by name (\`name\` or \`plugin:name\`), at most ${MOST_SKILLS}. The player cannot load skills itself: each one's SKILL.md and its folder go into the brief.`,
+      },
     },
     required: ['prompt', 'model'],
   }
@@ -162,7 +172,7 @@ type Answer = { isOk: boolean; text: string; isPending?: boolean }
 // What the runner reads from a job's staging folder, and what `collect` reads
 // back when the session that started the job is gone.
 type Job = { cwd: string; tries: string[][]; stdin?: string; maxMs: number; meta: Performance }
-type Choice = { model?: string; effort?: string; isEditing?: boolean }
+type Choice = { model?: string; effort?: string; isEditing?: boolean; skills?: Skill[] }
 
 function modelLines(models: Model[]) {
   return models.map(m => `- ${m.id} (effort: ${m.efforts.join(', ')})${m.hint === '' ? '' : `: ${m.hint}`}`).join('\n')
@@ -201,6 +211,10 @@ ${modelLines(models.codex).replace(/^/gm, '    ')}
 ${modelLines(models.gemini).replace(/^/gm, '    ')}
   - A call to either waits a short while for the answer. A player that needs longer keeps working with no time limit, and the call hands back a job id: carry on with the other pieces, and when you are told the job finished, or when nothing else is left to do, read the answer with mcp__orchestra__collect. Never report a job's result before you have collected it, and never send the same request again while its job runs.
   - Each call names the \`model\` and \`effort\` that fit the piece, and a \`mode\`: \`answer\` (it reads and replies, and changes nothing) or \`edit\` (it does the work itself, writing files inside the project folder). Use \`edit\` when the piece is theirs to build. Only one writer works on a set of files at a time, and after an \`edit\` call you read what changed before you rely on it.
+
+## Skills
+
+Before briefing a piece, check the session's list of skills for one that fits it. A Claude subagent loads a skill itself: name the skill in its brief and tell it to invoke it. Codex and Gemini cannot load skills, so name them in the call's \`skills\` argument, and the orchestra puts each skill's instructions and folder into their brief. The routing line names the skills used (for example "Sonnet wrote the notes with tidy-notes").
 
 ## Briefs, review and the report
 
@@ -295,11 +309,16 @@ async function root($: EngineInterface, cwd?: string) {
   return isAbsolute(cwd) ? cwd : `${base}/${cwd}`
 }
 
-// The account-wide folder, ~/.orchestra.
-async function home($: EngineInterface) {
+// The person's home folder, where Claude keeps its skills and plugins.
+async function userHome($: EngineInterface) {
   const dir = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
   if (dir === undefined || dir === '') throw new Error('no home folder (USERPROFILE / HOME unset)')
-  return `${dir}/.orchestra`
+  return dir
+}
+
+// The account-wide folder, ~/.orchestra.
+async function home($: EngineInterface) {
+  return `${await userHome($)}/.orchestra`
 }
 
 async function memoryFile($: EngineInterface, scope: 'project' | 'global') {
@@ -351,9 +370,92 @@ async function projectFiles($: EngineInterface, cwd: string) {
   }
 }
 
+function skillName(skill: Skill) {
+  return skill.plugin === undefined ? skill.name : `${skill.plugin}:${skill.name}`
+}
+
+function skillFolder(skill: Skill) {
+  return skill.path.replace(/[\\/][^\\/]*$/, '')
+}
+
+function isSkill(value: unknown): value is Skill {
+  const s = value as Skill
+  return typeof s?.name === 'string' && typeof s.description === 'string' && typeof s.path === 'string' && (s.plugin === undefined || typeof s.plugin === 'string')
+}
+
+// How many single-letter edits turn one name into the other.
+function distance(a: string, b: string) {
+  let row = Array.from({ length: b.length + 1 }, (_, j) => j)
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i]
+    for (let j = 1; j <= b.length; j++) {
+      next.push(Math.min((row[j] ?? 0) + 1, (next[j - 1] ?? 0) + 1, (row[j - 1] ?? 0) + (a[i - 1] === b[j - 1] ? 0 : 1)))
+    }
+    row = next
+  }
+  return row[b.length] ?? 0
+}
+
+// Finds the skills a call names among those installed for this machine and
+// project. A bare name is the machine's own skill first, then a plugin's.
+async function pickSkills($: EngineInterface, asked: unknown, project: string): Promise<Skill[] | { deny: string }> {
+  if (asked === undefined) return []
+  if (!Array.isArray(asked) || asked.some(name => typeof name !== 'string')) return { deny: 'skills is a list of installed skill names.' }
+  const names = [...new Set(asked.map(name => String(name).trim()).filter(name => name !== ''))]
+  if (names.length > MOST_SKILLS) return { deny: `At most ${MOST_SKILLS} skills per call: give the player the ones this piece needs.` }
+  const unsafe = names.find(name => !SKILL_NAME.test(name))
+  if (unsafe !== undefined) {
+    return { deny: `"${unsafe.slice(0, 80)}" is not a skill name. Give names only (letters, digits, - and _, or plugin:name), never a path.` }
+  }
+  if (names.length === 0) return []
+  let index: Skill[] = []
+  try {
+    const listed: unknown = JSON.parse((await node($, SKILLS, [await userHome($), project], 60_000)).stdout)
+    if (Array.isArray(listed)) index = listed.filter(isSkill)
+  } catch {
+    // no list: every name is unknown below
+  }
+  const picked: Skill[] = []
+  for (const name of names) {
+    const [plugin, bare] = name.includes(':') ? name.split(':') : [undefined, name]
+    const matches = index.filter(s => s.name === bare && (plugin === undefined || s.plugin === plugin))
+    const own = matches.find(s => s.plugin === undefined)
+    if (own === undefined && matches.length > 1) {
+      return { deny: `More than one plugin has a skill "${name}": name one of ${matches.map(skillName).join(', ')}.` }
+    }
+    const one = own ?? matches[0]
+    if (one === undefined) {
+      const closest = index
+        .map(s => ({ label: skillName(s), far: Math.min(distance(name, skillName(s)), distance(bare ?? name, s.name)) }))
+        .sort((a, b) => a.far - b.far)
+        .slice(0, 8)
+        .map(s => s.label)
+      return {
+        deny: closest.length === 0 ? `No skill "${name}" is installed: this machine has no skills.` : `No skill "${name}" is installed. The closest installed: ${closest.join(', ')}.`,
+      }
+    }
+    picked.push(one)
+  }
+  return picked
+}
+
+// Each skill's instructions, for a player that cannot load skills itself.
+async function skillsSection($: EngineInterface, skills: Skill[]) {
+  if (skills.length === 0) return ''
+  const parts = await Promise.all(
+    skills.map(async skill => {
+      const text = (await readText($, skill.path)).trim()
+      const cut = text.length > SKILL_CHARS ? `\n\n[Cut at ${SKILL_CHARS} characters: read the rest in ${skill.path}.]` : ''
+      const body = text === '' ? `(Its SKILL.md could not be read here: read ${skill.path}.)` : text.slice(0, SKILL_CHARS) + cut
+      return `### ${skillName(skill)}\nFolder: ${skillFolder(skill)} (read the files the skill refers to from here)\n\n${body}`
+    }),
+  )
+  return `## Skills for this piece\nFollow the instructions of these skills for this piece.\n\n${parts.join('\n\n')}`
+}
+
 // What every player reads before the request: who it plays with, the shared
-// memory, and the map of the project it may read from.
-async function brief($: EngineInterface, prompt: string, cwd: string, isEditing: boolean) {
+// memory, the map of the project it may read from, and the skills it is to follow.
+async function brief($: EngineInterface, prompt: string, cwd: string, isEditing: boolean, skills: Skill[] = []) {
   const global = (await readText($, await memoryFile($, 'global'))).slice(-MEMORY_CHARS)
   const project = (await readText($, await memoryFile($, 'project'))).slice(-MEMORY_CHARS)
   return [
@@ -364,6 +466,7 @@ async function brief($: EngineInterface, prompt: string, cwd: string, isEditing:
     global === '' ? '' : `## Shared memory: about the owner (~/.orchestra/memory.md)\n${global}`,
     project === '' ? '' : `## Shared memory: this project (.orchestra/memory.md)\n${project}`,
     await projectFiles($, cwd),
+    await skillsSection($, skills),
     `## Request\n${prompt}`,
   ]
     .filter(part => part !== '')
@@ -522,7 +625,7 @@ async function consult(
   choice: Choice = {},
 ): Promise<Answer> {
   const project = await root($, cwd)
-  const { model, effort, isEditing = false } = choice
+  const { model, effort, isEditing = false, skills = [] } = choice
   const one: Performance = {
     id,
     player,
@@ -541,7 +644,7 @@ async function consult(
     // command line: Codex reads it as its standard input, Antigravity is
     // told to read it.
     const dir = await staging($, id)
-    await $.fs.write(`${dir}/request.md`, await brief($, prompt, project, isEditing))
+    await $.fs.write(`${dir}/request.md`, await brief($, prompt, project, isEditing, skills))
     let tries: string[][]
     if (player === 'codex') {
       // Model and effort come from the catalogue (plain ids), never from the request's text.
@@ -565,6 +668,8 @@ async function consult(
         isEditing ? 'accept-edits' : 'plan',
         '--add-dir',
         dir,
+        // Antigravity reads outside the project only from the folders it is given.
+        ...skills.flatMap(skill => ['--add-dir', skillFolder(skill)]),
         ...(isEditing ? ['--disable-slash-commands'] : []),
         '-p',
         ask,
@@ -788,7 +893,9 @@ async function play($: EngineInterface, e: { tool_use_id: string; [argument: str
   if (e.mode !== undefined && e.mode !== 'answer' && e.mode !== 'edit') return { deny: 'mode is answer or edit.' }
   const picked = choose(player, (await read($, catalog))[player], model, effort)
   if ('deny' in picked) return { deny: picked.deny }
-  const choice: Choice = { ...picked, isEditing: e.mode === 'edit' }
+  const skills = await pickSkills($, e.skills, await root($, cwd))
+  if ('deny' in skills) return { deny: skills.deny }
+  const choice: Choice = { ...picked, isEditing: e.mode === 'edit', ...(skills.length === 0 ? {} : { skills }) }
   const answer = await consult($, newId(player), player, prompt, cwd, choice)
   return { result: said(player, choice, choice.isEditing === true, answer) }
 }

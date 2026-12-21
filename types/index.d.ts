@@ -16,6 +16,15 @@ export type Catalog = {
   gemini: Model[]
 }
 
+// One installed skill, as the skills script finds it: `path` is its SKILL.md,
+// `plugin` the plugin that ships it (none for one of the machine's own).
+export type Skill = {
+  name: string
+  description: string
+  path: string
+  plugin?: string
+}
+
 // One consultation or image request, as the pane draws it and the tracker
 // (.orchestra/tracker.jsonl) keeps it.
 export type Performance = {
