@@ -21,23 +21,29 @@ type Run = { argv: readonly string[]; stdin?: string; cwd?: string }
 
 const STAGING = 'C:/Users/user/.orchestra/staging'
 
+function plain(path: string) {
+  const slashed = path.replaceAll('\\', '/')
+  return slashed.slice(Math.max(0, slashed.indexOf('C:/')))
+}
+
 // A fake machine: a project with two files, an empty memory, files kept in
 // `files`, and CLIs that answer from `answers`. Every process the mod starts
 // is recorded in `runs`, and so is every command a job tries, as the runner
 // would start it. A program named in `slow` keeps working until `finish`.
 function fakeMachine(on: On, answers: Record<string, string>, env: Record<string, string> = {}, slow: string[] = []) {
   const runs: Run[] = []
-  // The engine hands a hook each path in the host's own spelling, so the
-  // files are kept under one: forward slashes.
+  // The engine hands a hook each path in the host's own spelling (backslashes
+  // on Windows; elsewhere the fake's C:/ paths arrive under the working
+  // folder), so the files are kept under one: forward slashes, from C:/ on.
   const files = new (class extends Map<string, string> {
     override get(path: string) {
-      return super.get(path.replaceAll('\\', '/'))
+      return super.get(plain(path))
     }
     override has(path: string) {
-      return super.has(path.replaceAll('\\', '/'))
+      return super.has(plain(path))
     }
     override set(path: string, text: string) {
-      return super.set(path.replaceAll('\\', '/'), text)
+      return super.set(plain(path), text)
     }
   })()
   // Every prompt the mod submits, and how many of the next ones are dropped.
@@ -88,7 +94,7 @@ function fakeMachine(on: On, answers: Record<string, string>, env: Record<string
     }
     if (program === 'node' && e.argv[2] === WAIT) {
       const dir = e.argv[3] ?? ''
-      return ok(files.has(`${dir}/done.json`) ? 'done\n' : dead.has(dir.replaceAll('\\', '/')) || !files.has(`${dir}/job.json`) ? 'lost\n' : 'playing\n')
+      return ok(files.has(`${dir}/done.json`) ? 'done\n' : dead.has(plain(dir)) || !files.has(`${dir}/job.json`) ? 'lost\n' : 'playing\n')
     }
     if (program === 'node') return ok(answers.node ?? '')
     const answer = answers[program]
