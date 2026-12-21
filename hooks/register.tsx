@@ -87,6 +87,8 @@ const BARE_SKILL = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,79}$/
 const REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/
 // Where the catalogue says a skill comes from, to show: a repository, or a
 // host name with a short path.
+// A folder or file name from a repository, plain enough to show.
+const SAFE_SHOWN = /^[A-Za-z0-9._/-]{1,200}$/
 const SHOWN_SOURCE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}(\/[A-Za-z0-9_.-]{1,100}){0,3}$/
 // The person's list of GitHub owners skills may be installed from, in
 // ~/.orchestra, and what it holds when it is first written.
@@ -542,10 +544,10 @@ async function trustedOwners($: EngineInterface) {
   return owners
 }
 
-// Whether a path names the trusted list, however it is spelled: either slash,
-// any case, `.` and `..` parts, and the trailing dots and spaces and the
-// `::$DATA` that Windows reads as the same file.
-function isTrustedList(path: string) {
+// A path as the file system compares it, so two spellings of one file match:
+// either slash, any case, `.` and `..` folded, and the trailing dots and
+// spaces and the `::$DATA` that Windows reads as the same file.
+function normalPath(path: string) {
   const parts: string[] = []
   for (const raw of path.replace(/\\/g, '/').toLowerCase().split('/')) {
     if (raw === '..') {
@@ -555,15 +557,50 @@ function isTrustedList(path: string) {
     const part = raw === '.' ? '' : raw.replace(/::\$data$/, '').replace(/[. ]+$/, '')
     if (part !== '') parts.push(part)
   }
-  return parts.slice(-2).join('/') === `.orchestra/${TRUSTED_FILE}`
+  return parts.join('/')
 }
 
-// The guard itself: a path spelled as the trusted list, or one that lands on
-// it (a relative path, a link). Any other path goes on untouched.
+// Whether a path is spelled as the trusted list, in any folder: only for when
+// the guard itself has failed and cannot tell where a path lands.
+function isTrustedList(path: string) {
+  return normalPath(path).split('/').slice(-2).join('/') === `.orchestra/${TRUSTED_FILE}`
+}
+
+// Where a path lands: the real path of the file, or else of its nearest
+// folder that exists, with the rest of the path after it. A relative path is
+// read against the session's folder, and `~/` against the home folder.
+async function landing($: EngineInterface, path: string) {
+  const full = path.startsWith('~/') || path.startsWith('~\\') ? `${await userHome($)}/${path.slice(2)}` : isAbsolute(path) ? path : `${await $.session.cwd()}/${path}`
+  const parts = full.replace(/\\/g, '/').split('/')
+  const rest: string[] = []
+  while (parts.length > 0) {
+    const joined = parts.join('/')
+    // A bare drive (`C:`) is that drive's current folder: its root is `C:/`.
+    const at = /^[A-Za-z]:$/.test(joined) ? `${joined}/` : joined
+    const real = at === '' ? undefined : (await $.fs.stat(at, { resolve: true }).catch(() => undefined))?.realPath
+    if (real !== undefined) return { full, real: [real, ...rest].join('/') }
+    rest.unshift(parts.pop() ?? '')
+  }
+  return { full, real: full }
+}
+
+// The guard on Edit and Write. The trusted list is one file: the real path of
+// ~/.orchestra with the list's name after it. A path is refused when it lands
+// on that file, through a link or a relative spelling too; a file of the same
+// name in any other folder is not the list, and goes on untouched.
 async function guardList($: EngineInterface, path: string) {
-  if (isTrustedList(path)) return true
-  const stat = await $.fs.stat(path, { resolve: true }).catch(() => undefined)
-  return stat?.realPath !== undefined && isTrustedList(stat.realPath)
+  const dir = await home($)
+  const realDir = (await $.fs.stat(dir, { resolve: true }).catch(() => undefined))?.realPath
+  const guarded = new Set([normalPath(`${dir}/${TRUSTED_FILE}`), normalPath(`${realDir ?? dir}/${TRUSTED_FILE}`)])
+  const { full, real } = await landing($, path)
+  return guarded.has(normalPath(full)) || guarded.has(normalPath(real))
+}
+
+// The shell tools are given a tripwire, not a boundary: a command that names
+// the list is refused, but a command can reach a file without naming it. What
+// holds the shell back is the person's own permission settings.
+function namesTrustedList(command: unknown) {
+  return typeof command === 'string' && command.toLowerCase().includes('trusted-sources')
 }
 
 // The label of every installed skill, as the skills script lists them, or
@@ -610,16 +647,17 @@ function catalogued(raw: unknown, trusted: Set<string>, labels: string[] | undef
 
 function foundLine(one: Found) {
   const where = `${CATALOGUE}/${one.source}/${one.skill}`
-  const named = one.name === one.skill ? one.name : `${one.name} (skill "${one.skill}")`
+  // Every name the catalogue supplied stays inside backticks.
+  const named = one.name === one.skill ? `\`${one.name}\`` : `\`${one.name}\` (skill \`${one.skill}\`)`
   const standing =
     one.installedAs !== undefined
-      ? `already installed as ${one.installedAs}`
+      ? `already installed as \`${one.installedAs}\``
       : one.isTrusted
-        ? `trusted owner: install with source "${one.source}", skill "${one.skill}"`
+        ? `trusted owner: install with source \`${one.source}\`, skill \`${one.skill}\``
         : one.isRepo
           ? 'owner not on the trusted list'
           : 'not on GitHub'
-  return `- ${named}, from ${one.source}, ${one.installs} installs, ${standing}. ${where}`
+  return `- ${named}, from \`${one.source}\`, ${one.installs} installs, ${standing}. ${where}`
 }
 
 // Searches the catalogue and says what it found: for the head (a tool
@@ -689,17 +727,22 @@ async function installSkill($: EngineInterface, source: unknown, skill: unknown)
   const path = plainLine(got.path, 300)
   const commit = typeof got.commit === 'string' && /^[0-9a-f]{7,64}$/.test(got.commit) ? got.commit : 'unknown'
   const files = typeof got.files === 'number' ? got.files : 0
-  const scripts = Array.isArray(got.scripts) ? got.scripts.filter(file => typeof file === 'string').map(file => plainLine(file, 120)) : []
+  // Folder and file names come from the repository: each is shown only when
+  // it is plainly a path, else it is only counted.
+  const scripts = Array.isArray(got.scripts) ? got.scripts.filter((file): file is string => typeof file === 'string') : []
   const others = typeof got.scriptCount === 'number' ? got.scriptCount : scripts.length
-  const shown = scripts.slice(0, 8)
+  const shown = scripts.filter(file => SAFE_SHOWN.test(file)).slice(0, 8)
+  const folder = typeof got.folder === 'string' && SAFE_SHOWN.test(got.folder) ? got.folder : undefined
   const links = typeof got.skippedLinks === 'number' ? got.skippedLinks : 0
   await node($, APPEND, [`${dir}/skills.jsonl`, JSON.stringify({ source: from, skill: name, commit, path, at: new Date().toISOString() }) + '\n'])
   return {
     result: [
-      `Installed the skill "${name}" from ${from} (commit ${commit.slice(0, 12)}) in ${path}: ${files} file${files === 1 ? '' : 's'}${typeof got.folder === 'string' ? `, from ${plainLine(got.folder, 200)} in the repository` : ''}.`,
+      `Installed the skill "${name}" from ${from} (commit ${commit.slice(0, 12)}) in ${path}: ${files} file${files === 1 ? '' : 's'}${folder === undefined ? '' : `, from ${folder} in the repository`}.`,
       ...(others === 0
         ? []
-        : [`It holds ${others} file${others === 1 ? '' : 's'} other than markdown (${shown.join(', ')}${others > shown.length ? `, and ${others - shown.length} more` : ''}): read them before a player runs them.`]),
+        : [
+            `It holds ${others} file${others === 1 ? '' : 's'} other than markdown${shown.length === 0 ? '' : ` (${shown.join(', ')}${others > shown.length ? `, and ${others - shown.length} more` : ''})`}: read them before a player runs them.`,
+          ]),
       ...(links === 0 ? [] : [`${links} symbolic link${links === 1 ? ' was' : 's were'} left out.`]),
       own === ''
         ? `Give it to Codex or Gemini now, by name, through \`skills\` ("${name}"). The session's own list of skills shows it from the next session on.`
@@ -1390,11 +1433,17 @@ export const register: Register = on => {
 
   // The trusted list is the owner's alone. Every other file an Edit or a
   // Write names passes through as it came; should the guard itself fail, the
-  // call goes on unless its path is spelled as the list.
+  // call goes on unless its path is spelled as the list. The shell tools get a
+  // tripwire on the list's name (see namesTrustedList), which passes the call
+  // on should it fail.
   on('tool.call', { tool: 'Edit' }, async ($, e, next) => ((await guardList($, e.file_path)) ? { deny: TRUSTED_DENY } : next(e)))
     .catch(($, e, next) => (next.called ? next(e) : isTrustedList(String(e.file_path)) ? { deny: TRUSTED_DENY } : next(e)))
   on('tool.call', { tool: 'Write' }, async ($, e, next) => ((await guardList($, e.file_path)) ? { deny: TRUSTED_DENY } : next(e)))
     .catch(($, e, next) => (next.called ? next(e) : isTrustedList(String(e.file_path)) ? { deny: TRUSTED_DENY } : next(e)))
+  on('tool.call', { tool: 'Bash' }, ($, e, next) => (namesTrustedList(e.command) ? { deny: TRUSTED_DENY } : next(e)))
+    .catch(($, e, next) => next(e))
+  on('tool.call', { tool: 'PowerShell' }, ($, e, next) => (namesTrustedList(e.command) ? { deny: TRUSTED_DENY } : next(e)))
+    .catch(($, e, next) => next(e))
 
   on('command.run', { command: 'orchestra' }, async ($, e) => {
     const task = e.args.trim()

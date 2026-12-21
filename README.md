@@ -70,8 +70,18 @@ head offers to draft one; you decide whether it is kept.
 
 The trusted list is `~/.orchestra/trusted-sources.txt`: one GitHub owner per
 line, `#` for comments, any case. It is written with `anthropics` and
-`vercel-labs` when missing, and only you edit it: the mod refuses the
-session's own Edit and Write tools on it, however the path is spelled.
+`vercel-labs` when missing, and only you edit it. The mod refuses the
+session's own Edit and Write tools on that file, however the path is spelled
+or reached (a relative path, a link), and refuses a Bash or PowerShell
+command that names it.
+
+What this gate is, and is not: it stops the orchestra's own install tool from
+fetching from an owner who is not on the list (the clone also ignores your
+own git configuration and refuses redirects, so the URL it was given is the
+one it fetches), and it blocks the ordinary ways a session would edit the
+list. It is not a sandbox. A shell command can reach a file without naming
+it, so a session that runs shell commands is still bound only by your own
+Claude Code permission settings.
 
 `ask_codex` and `ask_gemini` refuse a call that names no model, so no model
 gets the work by default. The models come from `~/.orchestra/models.json`,
