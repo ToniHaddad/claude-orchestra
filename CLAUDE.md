@@ -32,7 +32,12 @@ A correction to how the orchestra behaves, given in any session on any
 project, is a change to this repo, not a note in memory:
 
 1. Find where the behaviour comes from. How work is routed, who heads, what
-   the reply says: the `routing()` text in `hooks/register.tsx`. What a
+   the reply says, the plan that comes first, how machines are chosen and
+   the standing skills: the `routing()` text in `hooks/register.tsx` (the
+   machines themselves and the standing skills are the owner's files,
+   `~/.orchestra/devices.md` and `standing-skills.txt`, read by
+   `readDevices()` and `standingSkills()`: a correction about one machine or
+   one skill goes there, not into the repo). What a
    player is told: `brief()`. A tool's inputs or wording: the schemas and
    `$.tool.register` calls. CLI flags: `consult()` and `draw()`.
 2. Write the correction as a general rule, in the words of the prompt around

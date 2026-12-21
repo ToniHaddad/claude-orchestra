@@ -83,6 +83,64 @@ list. It is not a sandbox. A shell command can reach a file without naming
 it, so a session that runs shell commands is still bound only by your own
 Claude Code permission settings.
 
+### Plan first
+
+A task with real work in it starts with a plan, before anything is changed:
+the steps and, for each, who plays it (which model), the skills, tools, MCP
+servers and mods it uses, and the machine it runs on when you have more than
+one. Where the session offers plan mode (`EnterPlanMode`), the plan is
+written there; otherwise it is presented in the reply. Work starts once you
+confirm the plan and the instructions, and from then on the orchestra
+delivers the whole task without asking again, except for a step the plan did
+not cover that is risky or cannot be undone. A quick question, a lookup or a
+one-line edit gets no plan, nor does a task you said to do without one, nor a
+subagent or a consulted player. `ORCHESTRA_PLAN=off` leaves this out.
+
+### Your machines
+
+If you work on more than one machine, describe them in
+`~/.orchestra/devices.md`: one `## <host name>` section per machine, with what
+it has, what it is best and weak at, and how to reach it. For example:
+
+```markdown
+## study-pc (Windows desktop)
+Strong GPU, lots of disk: long builds, renders, large jobs.
+Reach it over SSH as study-pc.
+
+## attic-server
+Always on, small CPU: services that must keep running.
+```
+
+The routing then gains a `## Devices` section with your text (up to 4,000
+characters; a longer file is cut, with a note) and the rule: each piece runs
+on the machine that fits it best, a small piece stays where the session is,
+and the plan and the routing line name the machine. The mod compares the
+machine's host name (`COMPUTERNAME`, else `HOSTNAME`, else the `hostname`
+program) with the first word of each `##` heading, any case, and says which
+machine the session runs on when one matches. Your text is read as your own
+notes; control characters are taken out. `/orchestra-devices` shows the file
+as the mod read it and the machine it took the session to be on. No file, no
+section.
+
+### Standing skills
+
+Skills that belong to every task with real work in it, whatever the task,
+go in `~/.orchestra/standing-skills.txt`, one per line (`name` or
+`plugin:name`, `#` for comments, at most 10; a line that is not a skill name
+is ignored):
+
+```
+# part of every task
+tidy-notes
+writing:plain-words   # keeps the docs readable
+```
+
+The `## Skills` section then names them: they go into the plan and each is
+invoked at the point its own instructions say, but not for a quick question
+or a lookup.
+
+### Models
+
 `ask_codex` and `ask_gemini` refuse a call that names no model, so no model
 gets the work by default. The models come from `~/.orchestra/models.json`,
 which the mod rebuilds once a day from Codex's own catalogue and
@@ -100,6 +158,7 @@ which the mod rebuilds once a day from Codex's own catalogue and
 | `/remember [global] <note>` | Add to the shared memory |
 | `/skills-find <query>` | Search the skills catalogue; marks trusted owners and installed skills |
 | `/orchestra-memory` | Show the account-wide and project memory |
+| `/orchestra-devices` | Show the devices file as the mod read it, and which machine this session is on |
 | `/tracker` | Last 15 consultations and images, across all projects |
 | `/orchestra-pane` | Live pane: who is playing, done, failed |
 
@@ -138,6 +197,7 @@ All are environment variables, read on the machine the session runs on.
 |---|---|
 | `ORCHESTRA_OWNER` | The name the routing instruction uses for you. Unset: "the user". |
 | `ORCHESTRA_ROUTING=off` | Leaves the standing instruction out. The tools and commands stay. |
+| `ORCHESTRA_PLAN=off` | Leaves the plan-first section out of the standing instruction. |
 | `ORCHESTRA_CODEX` | Full path of the Codex executable to run in place of the one on `PATH`. |
 | `ORCHESTRA_WAIT_S` | Seconds a call waits for its answer before it hands back a job id. Unset: 120. `0`: every call comes back as a job at once. At most 540. |
 | `ORCHESTRA_MAX_MIN` | Minutes after which a job still running is stopped, with everything it started. Unset: 120. |
@@ -152,6 +212,8 @@ All are environment variables, read on the machine the session runs on.
 ~/.orchestra/staging/           per-request working folders (safe to delete)
 ~/.orchestra/trusted-sources.txt  GitHub owners skills may be installed from (yours to edit)
 ~/.orchestra/skills.jsonl       one line per skill installed: source, commit, path
+~/.orchestra/devices.md         your machines and what each is best at (yours to write)
+~/.orchestra/standing-skills.txt  skills every task with real work in it uses (yours to write)
 <project>/.orchestra/memory.md  decisions about one project
 ```
 
