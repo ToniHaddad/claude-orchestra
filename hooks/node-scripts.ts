@@ -74,6 +74,81 @@ console.log(JSON.stringify(models.filter(m => m.visibility === 'list').map(m => 
 }))))
 `
 
+// skills <home> <project> <name...>: finds the installed skills a call asked
+// for by name (`name` or `plugin:name`), and prints
+//   { picked: [{ name, description, path, plugin? }], names: [label, ...] }
+// picked: every installed skill whose name is one of the bare names asked
+// (path its SKILL.md, plugin the plugin that ships it); names: the label of
+// every installed skill (`plugin:name` or `name`), for the closest names when
+// one is unknown. It looks in <project>/.claude/skills, then ~/.claude/skills
+// (so a project's skill wins over the home folder's of the same name), then
+// every plugin that ~/.claude/plugins/installed_plugins.json lists for the
+// whole account or for this project, a few levels deep, and reads each
+// SKILL.md's frontmatter. A folder or file that is missing is skipped.
+export const SKILLS = String.raw`
+const fs = require('fs'), path = require('path')
+const [home, project, ...asked] = process.argv.slice(1)
+const wanted = new Set(asked.map(name => name.split(':').pop()))
+const picked = [], names = [], seen = new Set()
+const same = (a, b) => path.resolve(a).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === path.resolve(b).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+function value(lines, key) {
+  const i = lines.findIndex(line => line.startsWith(key + ':'))
+  if (i < 0) return ''
+  let text = lines[i].slice(key.length + 1).trim()
+  // A block scalar: > or |, with an optional chomping sign and indent digit.
+  if (text === '' || /^[>|][+-]?[0-9]?[+-]?$/.test(text)) {
+    const parts = []
+    for (const line of lines.slice(i + 1)) {
+      if (line.trim() !== '' && !/^\s/.test(line)) break
+      parts.push(line.trim())
+    }
+    return parts.join(' ').replace(/\s+/g, ' ').trim()
+  }
+  const quoted = /^(['"])(.*?)\1(\s+#.*)?$/.exec(text)
+  if (quoted) return quoted[2]
+  return text.replace(/\s+#.*$/, '').trim()
+}
+function add(file, plugin) {
+  let text = ''
+  try { text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '') } catch { return }
+  const head = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)
+  const lines = head ? head[1].split(/\r?\n/) : []
+  const name = value(lines, 'name') || path.basename(path.dirname(file))
+  const label = plugin ? plugin + ':' + name : name
+  if (seen.has(label)) return
+  seen.add(label)
+  names.push(label)
+  if (wanted.has(name)) picked.push({ name, description: value(lines, 'description').slice(0, 300), path: file, ...(plugin ? { plugin } : {}) })
+}
+function walk(dir, depth, plugin) {
+  let entries = []
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+  // A folder that holds a SKILL.md is one skill: what is under it is its own.
+  if (entries.some(e => e.isFile() && e.name === 'SKILL.md')) return add(path.join(dir, 'SKILL.md'), plugin)
+  if (depth === 0) return
+  for (const e of entries) {
+    // Hidden folders are skipped, but for .claude, where some plugins keep their skills.
+    const isSkipped = e.name === 'node_modules' || (e.name.startsWith('.') && e.name !== '.claude')
+    if (e.isDirectory() && !isSkipped) walk(path.join(dir, e.name), depth - 1, plugin)
+  }
+}
+if (project) walk(path.join(project, '.claude', 'skills'), 4)
+walk(path.join(home, '.claude', 'skills'), 4)
+let installed = {}
+try { installed = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'plugins', 'installed_plugins.json'), 'utf8')).plugins || {} } catch {}
+for (const [key, entries] of Object.entries(installed)) {
+  for (const entry of [].concat(entries)) {
+    if (!entry || typeof entry.installPath !== 'string') continue
+    // One installed for the whole account (an entry with no scope is from before
+    // scopes, so it is too), or for this project only.
+    const isAccountWide = entry.scope === undefined || entry.scope === 'user'
+    if (!isAccountWide && !(project && typeof entry.projectPath === 'string' && same(entry.projectPath, project))) continue
+    walk(entry.installPath, 6, key.split('@')[0])
+  }
+}
+console.log(JSON.stringify({ picked, names }))
+`
+
 // launch <jobDir> <runnerScript>: starts the runner as a process of its own
 // and returns at once. The runner is tied to no call and no session, so no
 // time limit of the engine's applies to it and it outlives a lost connection.

@@ -1,7 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { LAUNCH, WAIT } from '../hooks/node-scripts'
+import { LAUNCH, SKILLS, WAIT } from '../hooks/node-scripts'
+import type { Skill } from '../types'
 
 const ok = (stdout: string) => ({
   value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
@@ -30,7 +31,15 @@ function plain(path: string) {
 // `files`, and CLIs that answer from `answers`. Every process the mod starts
 // is recorded in `runs`, and so is every command a job tries, as the runner
 // would start it. A program named in `slow` keeps working until `finish`.
-function fakeMachine(on: On, answers: Record<string, string>, env: Record<string, string> = {}, slow: string[] = []) {
+// The skills script finds what is asked among `skills`, or fails, or prints
+// more than the engine keeps.
+function fakeMachine(
+  on: On,
+  answers: Record<string, string>,
+  env: Record<string, string> = {},
+  slow: string[] = [],
+  skills: Skill[] | 'failed' | 'truncated' = [],
+) {
   const runs: Run[] = []
   // The engine hands a hook each path in the host's own spelling (backslashes
   // on Windows; elsewhere the fake's C:/ paths arrive under the working
@@ -95,6 +104,13 @@ function fakeMachine(on: On, answers: Record<string, string>, env: Record<string
     if (program === 'node' && e.argv[2] === WAIT) {
       const dir = e.argv[3] ?? ''
       return ok(files.has(`${dir}/done.json`) ? 'done\n' : dead.has(plain(dir)) || !files.has(`${dir}/job.json`) ? 'lost\n' : 'playing\n')
+    }
+    if (program === 'node' && e.argv[2] === SKILLS) {
+      if (skills === 'failed') return { value: { exitCode: 1, stdout: '', stderr: 'boom', isStdoutTruncated: false, isStderrTruncated: false } }
+      if (skills === 'truncated') return { value: { exitCode: 0, stdout: '{"picked":[],"names":[]}', stderr: '', isStdoutTruncated: true, isStderrTruncated: false } }
+      const wanted = e.argv.slice(5).map(name => name.split(':').pop())
+      const names = skills.map(s => (s.plugin === undefined ? s.name : `${s.plugin}:${s.name}`))
+      return ok(JSON.stringify({ picked: skills.filter(s => wanted.includes(s.name)), names }))
     }
     if (program === 'node') return ok(answers.node ?? '')
     const answer = answers[program]
@@ -505,4 +521,135 @@ test('a notice that was dropped is sent again, and one job is tracked once howev
   expect(runs.prompts.length).toBe(2)
   expect(runs.prompts[1]).toBe(runs.prompts[0])
   expect(tracked(runs).length).toBe(1)
+})
+
+const TIDY: Skill = { name: 'tidy-notes', description: 'Tidy a folder of notes.', path: 'C:/Users/user/.claude/skills/tidy-notes/SKILL.md' }
+const PLAIN: Skill = { name: 'plain-words', description: 'Write in plain words.', path: 'C:/plugins/writing/skills/plain-words/SKILL.md', plugin: 'writing' }
+
+test('a call with skills puts each skill and its folder in the brief', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'ok', agy: 'ok' }, {}, [], [TIDY, PLAIN])
+  runs.files.set(TIDY.path, '---\nname: tidy-notes\n---\nSort notes by date, one folder per month.')
+  runs.files.set(PLAIN.path, '---\nname: plain-words\n---\nUse short sentences.')
+
+  const ran = await $.tool.call({
+    tool: 'mcp__orchestra__ask_codex',
+    tool_use_id: 't36',
+    prompt: 'Tidy the notes',
+    model: 'gpt-6.1-sol',
+    skills: ['tidy-notes', 'writing:plain-words'],
+  })
+  await $.tool.call({ tool: 'mcp__orchestra__ask_gemini', tool_use_id: 't37', prompt: 'Tidy the notes', model: 'gemini-4-hydrogen', skills: ['plain-words'] })
+
+  expect(ran.result).toBe('codex (gpt-6.1-sol) says:\n\nok')
+  const stdin = runs.find(r => r.argv[0] === 'codex')?.stdin ?? ''
+  expect(stdin).toContain('## Skills for this piece')
+  expect(stdin).toContain('### tidy-notes\nFolder: C:/Users/user/.claude/skills/tidy-notes')
+  expect(stdin).toContain('Sort notes by date, one folder per month.')
+  expect(stdin).toContain('### writing:plain-words')
+  expect(stdin).toContain('Use short sentences.')
+  expect(stdin.indexOf('## Skills for this piece')).toBeLessThan(stdin.indexOf('## Request'))
+  const agy = runs.find(r => r.argv[0] === 'agy' && r.argv.includes('-p'))
+  expect(agy?.argv.join(' ')).toContain('--add-dir C:/plugins/writing/skills/plain-words')
+})
+
+test('a long skill is cut at 12,000 characters, and the brief says where the rest is', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'ok' }, {}, [], [TIDY])
+  const head = Array.from({ length: 1400 }, (_, i) => `line${String(i).padStart(4, '0')}`).join('\n').slice(0, 12_000)
+  runs.files.set(TIDY.path, `${head}TAIL-PAST-THE-CAP`)
+
+  await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't38', prompt: 'hi', model: 'gpt-6-luna', skills: ['tidy-notes'] })
+
+  const stdin = runs.find(r => r.argv[0] === 'codex')?.stdin ?? ''
+  expect(head.length).toBe(12_000)
+  expect(stdin).toContain(`${head}\n\n[Cut at 12000 characters: read the rest in ${TIDY.path}.]`)
+  expect(stdin).not.toContain('TAIL-PAST-THE-CAP')
+})
+
+test('a skill of exactly 12,000 characters is given whole, with no cut notice', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'ok' }, {}, [], [TIDY])
+  runs.files.set(TIDY.path, `${'y'.repeat(11_999)}z`)
+
+  await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't38b', prompt: 'hi', model: 'gpt-6-luna', skills: ['tidy-notes'] })
+
+  const stdin = runs.find(r => r.argv[0] === 'codex')?.stdin ?? ''
+  expect(stdin).toContain(`${'y'.repeat(11_999)}z\n\n## Request`)
+  expect(stdin).not.toContain('[Cut at')
+})
+
+test('Gemini gets the skill folders to read in answer mode only, never where it may write', async ($, on) => {
+  const runs = fakeMachine(on, { agy: 'ok' }, {}, [], [TIDY])
+  runs.files.set(TIDY.path, 'Sort notes by date.')
+  const folder = 'C:/Users/user/.claude/skills/tidy-notes'
+
+  await $.tool.call({ tool: 'mcp__orchestra__ask_gemini', tool_use_id: 't44', prompt: 'Tidy', model: 'gemini-4-argon', skills: ['tidy-notes'] })
+  await $.tool.call({ tool: 'mcp__orchestra__ask_gemini', tool_use_id: 't45', prompt: 'Tidy', model: 'gemini-4-argon', skills: ['tidy-notes'], mode: 'edit' })
+
+  const [answer, edit] = runs.filter(r => r.argv[0] === 'agy' && r.argv.includes('-p'))
+  expect(answer?.argv.join(' ')).toContain(`--add-dir ${folder}`)
+  expect(edit?.argv).toContain('accept-edits')
+  expect(edit?.argv).not.toContain(folder)
+  const briefs = [...runs.files.entries()].filter(([path]) => path.endsWith('/request.md')).map(([, text]) => text)
+  expect(briefs.some(text => text.includes(`Folder: ${folder} (you may not be able to read it: follow the text below)`) && text.includes('Sort notes by date.'))).toBe(true)
+})
+
+test('a skill scan that fails is refused as not listed, not as no skills', async ($, on) => {
+  fakeMachine(on, { codex: 'ok' }, {}, [], 'failed')
+  const failed = await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't46', prompt: 'hi', model: 'gpt-6-luna', skills: ['tidy-notes'] })
+  expect(String(failed.deny)).toContain('The installed skills could not be listed')
+})
+
+test('a skill scan whose output was truncated is refused as not listed', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'ok' }, {}, [], 'truncated')
+  const cut = await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't47', prompt: 'hi', model: 'gpt-6-luna', skills: ['tidy-notes'] })
+  expect(String(cut.deny)).toContain('The installed skills could not be listed')
+  expect(String(cut.deny)).not.toContain('no skills')
+  expect(runs.find(r => r.argv[0] === 'codex')).toBe(undefined)
+})
+
+test('an unknown skill is refused with the closest installed names', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'ok' }, {}, [], [TIDY, PLAIN])
+
+  const ran = await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't39', prompt: 'hi', model: 'gpt-6-luna', skills: ['tidy-note'] })
+
+  expect(String(ran.deny)).toContain('No skill "tidy-note" is installed')
+  expect(String(ran.deny)).toContain('tidy-notes')
+  expect(String(ran.deny)).toContain('writing:plain-words')
+  expect(runs.find(r => r.argv[0] === 'codex')).toBe(undefined)
+})
+
+test('a skill name that is a path, or too many skills, is refused before anything runs', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'ok' }, {}, [], [TIDY])
+
+  const dots = await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't40', prompt: 'hi', model: 'gpt-6-luna', skills: ['../../memory'] })
+  const slash = await $.tool.call({ tool: 'mcp__orchestra__ask_gemini', tool_use_id: 't41', prompt: 'hi', model: 'gemini-4-argon', skills: ['C:/notes/SKILL.md'] })
+  const many = await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't42', prompt: 'hi', model: 'gpt-6-luna', skills: ['a', 'b', 'c', 'd'] })
+
+  expect(String(dots.deny)).toContain('is not a skill name')
+  expect(String(slash.deny)).toContain('never a path')
+  expect(String(many.deny)).toContain('At most 3 skills per call')
+  expect(runs.length).toBe(0)
+})
+
+test('the routing tells the head how skills reach each player', async ($, on) => {
+  fakeMachine(on, {})
+
+  const composed = await $.prompt.compose(session(['Agent']))
+
+  const routing = composed.sections.find(section => section.id === 'orchestra:routing')?.text ?? ''
+  expect(routing).toContain('## Skills')
+  expect(routing).toContain("check the session's list of skills for one that fits it")
+  expect(routing).toContain('A Claude subagent loads a skill itself: name the skill in its brief')
+  expect(routing).toContain("Codex and Gemini cannot load skills, so name them in the call's `skills` argument")
+  expect(routing).toContain('The routing line names the skills used')
+})
+
+test('a call with no skills runs no skill scan and briefs as before', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'ok' }, {}, [], [TIDY])
+
+  await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't43', prompt: 'hi', model: 'gpt-6-luna' })
+
+  expect(runs.some(r => r.argv[0] === 'node' && r.argv[2] === SKILLS)).toBe(false)
+  const stdin = runs.find(r => r.argv[0] === 'codex')?.stdin ?? ''
+  expect(stdin).not.toContain('## Skills for this piece')
+  expect(stdin).toContain('## Project files (2 total)\nREADME.md\nsrc/app.py\n\n## Request\nhi')
 })
