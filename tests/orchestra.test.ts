@@ -882,3 +882,118 @@ test('the routing tells the head when to search the catalogue, what to install, 
   expect(routing).toContain('Never edit the trusted list')
   expect(routing).toContain("offer to draft a skill for it with the session's skill-authoring skill; Sam decides whether it is kept, and where")
 })
+
+const DEVICES = 'C:/Users/user/.orchestra/devices.md'
+const STANDING = 'C:/Users/user/.orchestra/standing-skills.txt'
+const NOTES = '## study-pc (Windows desktop)\nStrong GPU, lots of disk: long builds and renders.\nReach it over SSH as study-pc.\n\n## attic-server\nAlways on, small CPU: services that must keep running.\n'
+const routingOf = async ($: { prompt: { compose: (input: ReturnType<typeof session>) => Promise<{ sections: readonly { id: string; text: string }[] }> } }, tools = ['Agent']) =>
+  (await $.prompt.compose(session(tools))).sections.find(section => section.id === 'orchestra:routing')?.text ?? ''
+
+test('with no devices or standing-skills file the routing says nothing of either', async ($, on) => {
+  fakeMachine(on, {}, { COMPUTERNAME: 'study-pc' })
+
+  const routing = await routingOf($)
+
+  expect(routing).not.toContain('## Devices')
+  expect(routing).not.toContain('This session runs on')
+  expect(routing).not.toContain('part of every task')
+  expect(routing).not.toContain('the machine it runs on')
+})
+
+test('a devices file adds a Devices section with its text, and names the machine the session is on', async ($, on) => {
+  const runs = fakeMachine(on, {}, { COMPUTERNAME: 'STUDY-PC', ORCHESTRA_OWNER: 'Sam' })
+  runs.files.set(DEVICES, NOTES.replace('\n\n', '\n\u0007\n'))
+
+  const routing = await routingOf($)
+
+  expect(routing).toContain("## Devices\n\nSam's machines and what each is best at follow, in Sam's own notes (~/.orchestra/devices.md). This session runs on study-pc.")
+  expect(routing).toContain('### study-pc (Windows desktop)\nStrong GPU, lots of disk')
+  expect(routing).toContain('### attic-server\nAlways on')
+  expect(routing).toContain('Name the machine in the plan, and in the routing line when a piece ran elsewhere.')
+  expect(routing).toContain('the tools and MCP servers it needs, any mods involved, and the machine it runs on.')
+  expect(routing).not.toContain('\u0007')
+  expect(routing.indexOf('## Devices')).toBeGreaterThan(routing.indexOf('## The players'))
+  expect(routing.indexOf('## Devices')).toBeLessThan(routing.indexOf('## Skills'))
+})
+
+test('an unknown host name names no machine, and HOSTNAME is read when COMPUTERNAME is unset', async ($, on) => {
+  const runs = fakeMachine(on, {}, { HOSTNAME: 'garage-laptop' })
+  runs.files.set(DEVICES, NOTES)
+
+  const routing = await routingOf($)
+
+  expect(routing).toContain('## Devices')
+  expect(routing).not.toContain('This session runs on')
+})
+
+test('a long devices file is cut, with a note where the rest is', async ($, on) => {
+  const runs = fakeMachine(on, {}, { COMPUTERNAME: 'attic-server' })
+  runs.files.set(DEVICES, `${NOTES}\n${'More notes on the disks.\n'.repeat(400)}TAIL-PAST-THE-CAP`)
+
+  const routing = await routingOf($)
+
+  expect(routing).toContain('[Cut at 4000 characters: the rest is in ~/.orchestra/devices.md.]')
+  expect(routing).not.toContain('TAIL-PAST-THE-CAP')
+  expect(routing).toContain('This session runs on attic-server.')
+})
+
+test('the plan section is in by default, uses plan mode only where the session has it, and ORCHESTRA_PLAN=off leaves it out', async ($, on) => {
+  const env: Record<string, string> = { ORCHESTRA_OWNER: 'Sam' }
+  fakeMachine(on, {}, env)
+
+  const plain = await routingOf($)
+  const withMode = await routingOf($, ['Agent', 'EnterPlanMode', 'ExitPlanMode'])
+  env.ORCHESTRA_PLAN = 'off'
+  const off = await routingOf($, ['Agent', 'EnterPlanMode'])
+
+  expect(plain).toContain('## Start with a plan\n\nA task with real work in it starts with a plan, before anything is changed.')
+  expect(plain).toContain('Work starts only after Sam confirms the plan and the instructions')
+  expect(plain).toContain('except for a step the plan did not cover that is risky or cannot be undone')
+  expect(plain).toContain('No plan for a quick question, a lookup or a one-line edit')
+  expect(plain).toContain('Present it in the reply and wait.')
+  expect(plain).not.toContain('EnterPlanMode')
+  expect(plain.indexOf('## Start with a plan')).toBeLessThan(plain.indexOf('## Who heads the orchestra'))
+  expect(withMode).toContain("Write it in the session's plan mode (EnterPlanMode, then ExitPlanMode to present it).")
+  expect(off).not.toContain('## Start with a plan')
+  expect(off).not.toContain('EnterPlanMode')
+  expect(off).toContain('## Who heads the orchestra')
+})
+
+test('standing skills from the file join the Skills section; invalid lines and those past ten do not', async ($, on) => {
+  const runs = fakeMachine(on, {})
+  const names = Array.from({ length: 11 }, (_, i) => `step-${i + 1}`)
+  runs.files.set(STANDING, ['# every task', 'tidy-notes  # notes stay tidy', 'writing:plain-words', '../evil', 'two words', 'C:/skills/x', 'tidy-notes', ...names].join('\n'))
+
+  const routing = await routingOf($)
+
+  expect(routing).toContain('These skills are part of every task with real work in it, whatever the task is: `tidy-notes`, `writing:plain-words`, `step-1`')
+  expect(routing).toContain('`step-8`. Include them in the plan and invoke each at the point its own instructions say. They do not apply to a quick question or a lookup.')
+  expect(routing).not.toContain('step-9')
+  expect(routing).not.toContain('evil')
+  expect(routing).not.toContain('two words')
+  expect(routing.indexOf('part of every task')).toBeGreaterThan(routing.indexOf('## Skills'))
+})
+
+test('a session that cannot delegate gets nothing, whatever files there are', async ($, on) => {
+  const runs = fakeMachine(on, {}, { COMPUTERNAME: 'study-pc' })
+  runs.files.set(DEVICES, NOTES)
+  runs.files.set(STANDING, 'tidy-notes\n')
+
+  const composed = await $.prompt.compose(session(['Read', 'EnterPlanMode']))
+
+  expect(composed.sections.find(section => section.id === 'orchestra:routing')).toBe(undefined)
+})
+
+test('/orchestra-devices shows what was read and the machine, or where the file goes', async ($, on) => {
+  const runs = fakeMachine(on, {}, { COMPUTERNAME: 'study-pc' })
+
+  const missing = await $.command.run({ command: 'orchestra-devices', args: '' })
+  runs.files.set(DEVICES, NOTES)
+  const shown = await $.command.run({ command: 'orchestra-devices', args: '' })
+
+  expect(String(missing.text)).toContain(`No devices file: ${DEVICES} is missing or empty.`)
+  const text = String(shown.text)
+  expect(text).toContain(`**Devices** (${DEVICES})`)
+  expect(text).toContain('Machines: study-pc, attic-server. This machine: host name study-pc; this session runs on study-pc.')
+  expect(text).toContain('### attic-server\nAlways on')
+})

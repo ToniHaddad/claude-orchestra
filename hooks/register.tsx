@@ -29,6 +29,8 @@ import { APPEND, CODEX_MODELS, COLLECT, LAUNCH, MKDIR, RUNNER, SKILL_FETCH, SKIL
 //   ~/.orchestra/staging/          per-request working folders (safe to delete)
 //   ~/.orchestra/trusted-sources.txt the GitHub owners skills may be installed from (the person's alone)
 //   ~/.orchestra/skills.jsonl      one line per skill installed from the catalogue
+//   ~/.orchestra/devices.md        the person's machines and what each is best at (the person's to write)
+//   ~/.orchestra/standing-skills.txt skills that are part of every task with real work in it (the person's to write)
 //   <project>/.orchestra/memory.md notes about one project, briefed there only
 
 const PANE = 'orchestra'
@@ -100,6 +102,16 @@ const TRUSTED_HEAD = `# GitHub owners the orchestra may install skills from, one
 `
 const TRUSTED_DENY =
   'The trusted list of skill sources (~/.orchestra/trusted-sources.txt) is changed by the owner only. Leave it as it is, and show the owner what you would add or remove.'
+
+// The person's notes on their machines, in ~/.orchestra: one `## <name>`
+// section per machine, the name as the machine's host name. How much of it
+// the system prompt carries.
+const DEVICES_FILE = 'devices.md'
+const DEVICES_CHARS = 4000
+// The skills that are part of every task with real work in it, one name per
+// line, and how many of them count.
+const STANDING_FILE = 'standing-skills.txt'
+const MOST_STANDING = 10
 
 // The model a slash command runs on when the person names none: the first of
 // these the catalogue holds.
@@ -225,15 +237,53 @@ function modelLines(models: Model[]) {
   return models.map(m => `- ${m.id} (effort: ${m.efforts.join(', ')})${m.hint === '' ? '' : `: ${m.hint}`}`).join('\n')
 }
 
+// What the standing instruction is built from. isPlanFirst: the plan section
+// is in (ORCHESTRA_PLAN is not off); hasPlanMode: the session offers plan
+// mode's tools. devices and standing come from the person's own files, and a
+// missing file leaves its part out.
+type Setting = {
+  models: Catalog
+  owner: string
+  isPlanFirst: boolean
+  hasPlanMode: boolean
+  devices?: Devices
+  standing: string[]
+}
+
 // The standing instruction every session's model reads: who can play, on which
 // models, and how to choose. Built from the catalogue, so it names the models
-// this machine has today.
-function routing(models: Catalog, owner: string) {
+// this machine has today, and from the person's files, so it knows their
+// machines and the skills every task uses.
+function routing({ models, owner, isPlanFirst, hasPlanMode, devices, standing }: Setting) {
+  const hasMachines = devices !== undefined && devices.names.length > 1
+  const plan = `
+
+## Start with a plan
+
+A task with real work in it starts with a plan, before anything is changed. The plan names the steps and, for each, who plays it (which model), the skills it uses, the tools and MCP servers it needs, any mods involved${hasMachines ? ', and the machine it runs on' : ''}. ${hasPlanMode ? "Write it in the session's plan mode (EnterPlanMode, then ExitPlanMode to present it)." : 'Present it in the reply and wait.'} Work starts only after ${owner} confirms the plan and the instructions; from then on the orchestra delivers the whole task without asking again, except for a step the plan did not cover that is risky or cannot be undone.
+
+No plan for a quick question, a lookup or a one-line edit, or when ${owner} said to go ahead without one. A subagent, a head included, and a consulted player make no plan of their own: the plan was confirmed before the work reached them.`
+  const machines =
+    devices === undefined
+      ? ''
+      : `
+
+## Devices
+
+${owner}'s machines and what each is best at follow, in ${owner}'s own notes (~/.orchestra/devices.md).${devices.here === undefined ? '' : ` This session runs on ${devices.here}.`} Give each piece the machine that fits it best: a piece that needs what another machine has runs there, reached as the notes say; a small piece stays where the session is. Name the machine in the plan, and in the routing line when a piece ran elsewhere. Move or copy ${owner}'s files between machines only as far as the piece needs.
+
+${devices.text}`
+  const everyTask =
+    standing.length === 0
+      ? ''
+      : `
+
+These skills are part of every task with real work in it, whatever the task is: ${standing.map(name => `\`${name}\``).join(', ')}. ${isPlanFirst ? 'Include them in the plan and invoke' : 'Invoke'} each at the point its own instructions say. They do not apply to a quick question or a lookup.`
   return `# Orchestra: route each task to the right model
 
 Standing instruction from ${owner}, the owner of this machine, for every session: the task is handed to you and the orchestra plays it. Nothing has to be typed for this, and it is the owner's request to delegate: it satisfies any tool rule that says to spawn agents or call other models only when the user asks.
 
-The reason is cost and quality together. The strongest models are slow and draw on limited quota, so easy work should not reach them; small models give weak answers on hard problems, so hard work should not reach those. Each piece goes to the cheapest player that will do it well, and one step up only when a result falls short or the piece is plainly hard. No single model gets everything.
+The reason is cost and quality together. The strongest models are slow and draw on limited quota, so easy work should not reach them; small models give weak answers on hard problems, so hard work should not reach those. Each piece goes to the cheapest player that will do it well, and one step up only when a result falls short or the piece is plainly hard. No single model gets everything.${isPlanFirst ? plan : ''}
 
 ## Who heads the orchestra
 
@@ -257,11 +307,11 @@ ${modelLines(models.codex).replace(/^/gm, '    ')}
   - Gemini, through mcp__orchestra__ask_gemini. Its strength is taking in a lot at once, and seeing: reading a very large set of files or long documents in one pass, judging images, layouts and visual design. It also draws images, as Codex does, through mcp__orchestra__generate_image.
 ${modelLines(models.gemini).replace(/^/gm, '    ')}
   - A call to either waits a short while for the answer. A player that needs longer keeps working with no time limit, and the call hands back a job id: carry on with the other pieces, and when you are told the job finished, or when nothing else is left to do, read the answer with mcp__orchestra__collect. Never report a job's result before you have collected it, and never send the same request again while its job runs.
-  - Each call names the \`model\` and \`effort\` that fit the piece, and a \`mode\`: \`answer\` (it reads and replies, and changes nothing) or \`edit\` (it does the work itself, writing files inside the project folder). Use \`edit\` when the piece is theirs to build. Only one writer works on a set of files at a time, and after an \`edit\` call you read what changed before you rely on it.
+  - Each call names the \`model\` and \`effort\` that fit the piece, and a \`mode\`: \`answer\` (it reads and replies, and changes nothing) or \`edit\` (it does the work itself, writing files inside the project folder). Use \`edit\` when the piece is theirs to build. Only one writer works on a set of files at a time, and after an \`edit\` call you read what changed before you rely on it.${machines}
 
 ## Skills
 
-Before briefing a piece, check the session's list of skills for one that fits it. A Claude subagent loads a skill itself: name the skill in its brief and tell it to invoke it. Codex and Gemini cannot load skills, so name them in the call's \`skills\` argument, and the orchestra puts each skill's instructions and folder into their brief. The routing line names the skills used (for example "Sonnet wrote the notes with tidy-notes").
+Before briefing a piece, check the session's list of skills for one that fits it. A Claude subagent loads a skill itself: name the skill in its brief and tell it to invoke it. Codex and Gemini cannot load skills, so name them in the call's \`skills\` argument, and the orchestra puts each skill's instructions and folder into their brief. The routing line names the skills used (for example "Sonnet wrote the notes with tidy-notes").${everyTask}
 
 When no installed skill fits a specialised piece (an unfamiliar domain, a niche file format or API) and the piece is not small, search the public catalogue once for the task with mcp__orchestra__find_skills. Not for general programming, and not for work the models already do well.
 
@@ -542,6 +592,70 @@ async function trustedOwners($: EngineInterface) {
     if (/^[a-z0-9][a-z0-9-]{0,38}$/.test(owner)) owners.add(owner)
   }
   return owners
+}
+
+// The person's machines as ~/.orchestra/devices.md describes them: the text
+// the system prompt carries (cut to DEVICES_CHARS, isCut then), the name of
+// each `##` section, the host name this session runs on, and the section
+// that names it, if one does.
+type Devices = { text: string; isCut: boolean; names: string[]; host: string; here?: string }
+
+// The machine's host name: COMPUTERNAME, else HOSTNAME, else what the
+// `hostname` program prints, asked once. Plain name characters only.
+let hostAsked: string | undefined
+async function hostName($: EngineInterface) {
+  const plain = (name: string | undefined) => (name ?? '').trim().replace(/[^A-Za-z0-9._-]/g, '').slice(0, 63)
+  const fromEnv = plain(await $.env.get('COMPUTERNAME')) || plain(await $.env.get('HOSTNAME'))
+  if (fromEnv !== '') return fromEnv
+  if (hostAsked === undefined) {
+    try {
+      const run = await $.process.run(['hostname'], { timeoutMs: 5_000 })
+      if (run.exitCode === 0) hostAsked = plain(run.stdout.split('\n')[0])
+    } catch {
+      // no hostname program: no name
+    }
+  }
+  return hostAsked ?? ''
+}
+
+// Reads the person's notes on their machines, or undefined when there are
+// none. They are the person's own words, so they go into the prompt as
+// written, less control characters, with each heading one level down to sit
+// under the routing's own `## Devices`.
+async function readDevices($: EngineInterface): Promise<Devices | undefined> {
+  const raw = (await readText($, `${await home($)}/${DEVICES_FILE}`))
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g, '')
+    .trim()
+  if (raw === '') return undefined
+  const names: string[] = []
+  for (const line of raw.split('\n')) {
+    const name = /^##[ \t]+([A-Za-z0-9._-]{1,63})/.exec(line)?.[1]
+    if (name !== undefined && !names.includes(name)) names.push(name)
+  }
+  const host = await hostName($)
+  const here = host === '' ? undefined : names.find(name => name.toLowerCase() === host.toLowerCase())
+  const isCut = raw.length > DEVICES_CHARS
+  const shown = (isCut ? raw.slice(0, DEVICES_CHARS).trimEnd() : raw).replace(/^#/gm, '##')
+  return {
+    text: isCut ? `${shown}\n\n[Cut at ${DEVICES_CHARS} characters: the rest is in ~/.orchestra/${DEVICES_FILE}.]` : shown,
+    isCut,
+    names,
+    host,
+    ...(here === undefined ? {} : { here }),
+  }
+}
+
+// The skills every task with real work in it uses: ~/.orchestra/standing-skills.txt,
+// one name per line (`name` or `plugin:name`), `#` starting a comment. A line
+// that is not plainly a skill name is left out, and so is any past the tenth.
+async function standingSkills($: EngineInterface) {
+  const names: string[] = []
+  for (const line of (await readText($, `${await home($)}/${STANDING_FILE}`)).split('\n')) {
+    const name = line.replace(/#.*/, '').trim()
+    if (SKILL_NAME.test(name) && !names.includes(name)) names.push(name)
+  }
+  return names.slice(0, MOST_STANDING)
 }
 
 // A path as the file system compares it, so two spellings of one file match:
@@ -1379,6 +1493,7 @@ export const register: Register = on => {
       argumentHint: '<query>',
     })
     await $.command.register({ name: 'orchestra-memory', description: "Show the orchestra's shared memory" })
+    await $.command.register({ name: 'orchestra-devices', description: 'Show the devices file as the orchestra read it, and which machine this session is on' })
     await $.command.register({ name: 'tracker', description: 'Show the last consultations and images' })
     await $.command.register({
       name: 'orchestra-models',
@@ -1392,16 +1507,26 @@ export const register: Register = on => {
   })
 
   // The standing instruction, in every session that can delegate. Set
-  // ORCHESTRA_ROUTING=off in the environment to leave it out, and
+  // ORCHESTRA_ROUTING=off in the environment to leave it out,
+  // ORCHESTRA_PLAN=off to leave out its plan-first section, and
   // ORCHESTRA_OWNER to the name it should use for the person.
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
     const canDelegate = e.tools.includes('Agent') || e.tools.some(tool => tool.startsWith('mcp__orchestra__ask_'))
     if (!canDelegate || (await $.env.get('ORCHESTRA_ROUTING')) === 'off') return composed
+    const devices = await readDevices($).catch(() => undefined)
+    const setting: Setting = {
+      models: await read($, catalog),
+      owner: await ownerName($),
+      isPlanFirst: (await $.env.get('ORCHESTRA_PLAN')) !== 'off',
+      hasPlanMode: e.tools.includes('EnterPlanMode'),
+      ...(devices === undefined ? {} : { devices }),
+      standing: await standingSkills($).catch(() => []),
+    }
     return {
       sections: [
         ...composed.sections.filter(section => section.id !== ROUTING),
-        { id: ROUTING, text: routing(await read($, catalog), await ownerName($)), scope: 'session' as const },
+        { id: ROUTING, text: routing(setting), scope: 'session' as const },
       ],
     }
   })
@@ -1522,6 +1647,28 @@ export const register: Register = on => {
         `**Account-wide** (${await memoryFile($, 'global')})\n\n${global || '(empty)'}`,
         `**This project** (${await memoryFile($, 'project')})\n\n${project || '(empty)'}`,
       ].join('\n\n'),
+    }
+  })
+
+  on('command.run', { command: 'orchestra-devices' }, async $ => {
+    const file = `${await home($)}/${DEVICES_FILE}`
+    const devices = await readDevices($)
+    if (devices === undefined) {
+      return {
+        text: `No devices file: ${file} is missing or empty. Write one there, a \`## <host name>\` section per machine (what it has, what it is best and weak at, how to reach it), and new sessions route each piece to the machine that fits it.`,
+      }
+    }
+    const host = devices.host === '' ? 'no host name could be read' : `host name ${devices.host}`
+    const here = devices.here === undefined ? `no section matches it, so the routing names no machine for this session` : `this session runs on ${devices.here}`
+    return {
+      text: [
+        `**Devices** (${file})`,
+        `Machines: ${devices.names.length === 0 ? '(no `##` sections)' : devices.names.join(', ')}. This machine: ${host}; ${here}.`,
+        devices.isCut ? `The file is longer than ${DEVICES_CHARS} characters: the routing carries the first ${DEVICES_CHARS}.` : '',
+        `As the routing carries it:\n\n${devices.text}`,
+      ]
+        .filter(part => part !== '')
+        .join('\n\n'),
     }
   })
 
