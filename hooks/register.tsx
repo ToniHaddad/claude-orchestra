@@ -408,25 +408,34 @@ async function pickSkills($: EngineInterface, asked: unknown, project: string): 
     return { deny: `"${unsafe.slice(0, 80)}" is not a skill name. Give names only (letters, digits, - and _, or plugin:name), never a path.` }
   }
   if (names.length === 0) return []
-  let index: Skill[] = []
+  // The script prints the skills named and the label of every one installed.
+  let found: { picked: Skill[]; labels: string[] } | undefined
   try {
-    const listed: unknown = JSON.parse((await node($, SKILLS, [await userHome($), project], 60_000)).stdout)
-    if (Array.isArray(listed)) index = listed.filter(isSkill)
+    const run = await node($, SKILLS, [await userHome($), project, ...names], 60_000)
+    const listed = JSON.parse(run.stdout) as { picked?: unknown; names?: unknown }
+    const isWhole = run.exitCode === 0 && !run.isStdoutTruncated
+    if (isWhole && Array.isArray(listed.picked) && listed.picked.every(isSkill) && Array.isArray(listed.names) && listed.names.every(label => typeof label === 'string')) {
+      found = { picked: listed.picked, labels: listed.names }
+    }
   } catch {
-    // no list: every name is unknown below
+    // read as a failure below
   }
+  if (found === undefined) {
+    return { deny: 'The installed skills could not be listed on this machine, so no skill was given to the player. Call again without skills, or put what the skill says in the prompt.' }
+  }
+  const { labels } = found
   const picked: Skill[] = []
   for (const name of names) {
     const [plugin, bare] = name.includes(':') ? name.split(':') : [undefined, name]
-    const matches = index.filter(s => s.name === bare && (plugin === undefined || s.plugin === plugin))
+    const matches = found.picked.filter(s => s.name === bare && (plugin === undefined || s.plugin === plugin))
     const own = matches.find(s => s.plugin === undefined)
     if (own === undefined && matches.length > 1) {
       return { deny: `More than one plugin has a skill "${name}": name one of ${matches.map(skillName).join(', ')}.` }
     }
     const one = own ?? matches[0]
     if (one === undefined) {
-      const closest = index
-        .map(s => ({ label: skillName(s), far: Math.min(distance(name, skillName(s)), distance(bare ?? name, s.name)) }))
+      const closest = labels
+        .map(label => ({ label, far: Math.min(distance(name, label), distance(bare ?? name, label.split(':').pop() ?? label)) }))
         .sort((a, b) => a.far - b.far)
         .slice(0, 8)
         .map(s => s.label)
@@ -440,14 +449,18 @@ async function pickSkills($: EngineInterface, asked: unknown, project: string): 
 }
 
 // Each skill's instructions, for a player that cannot load skills itself.
-async function skillsSection($: EngineInterface, skills: Skill[]) {
+// canReadFolders: the player may read the skills' folders (not Gemini in edit
+// mode, which is given no folder outside the project it may write to).
+async function skillsSection($: EngineInterface, skills: Skill[], canReadFolders: boolean) {
   if (skills.length === 0) return ''
   const parts = await Promise.all(
     skills.map(async skill => {
       const text = (await readText($, skill.path)).trim()
-      const cut = text.length > SKILL_CHARS ? `\n\n[Cut at ${SKILL_CHARS} characters: read the rest in ${skill.path}.]` : ''
+      const rest = canReadFolders ? `read the rest in ${skill.path}` : `the rest is in ${skill.path}, which you may not be able to read`
+      const cut = text.length > SKILL_CHARS ? `\n\n[Cut at ${SKILL_CHARS} characters: ${rest}.]` : ''
       const body = text === '' ? `(Its SKILL.md could not be read here: read ${skill.path}.)` : text.slice(0, SKILL_CHARS) + cut
-      return `### ${skillName(skill)}\nFolder: ${skillFolder(skill)} (read the files the skill refers to from here)\n\n${body}`
+      const where = canReadFolders ? 'read the files the skill refers to from here' : 'you may not be able to read it: follow the text below'
+      return `### ${skillName(skill)}\nFolder: ${skillFolder(skill)} (${where})\n\n${body}`
     }),
   )
   return `## Skills for this piece\nFollow the instructions of these skills for this piece.\n\n${parts.join('\n\n')}`
@@ -455,7 +468,7 @@ async function skillsSection($: EngineInterface, skills: Skill[]) {
 
 // What every player reads before the request: who it plays with, the shared
 // memory, the map of the project it may read from, and the skills it is to follow.
-async function brief($: EngineInterface, prompt: string, cwd: string, isEditing: boolean, skills: Skill[] = []) {
+async function brief($: EngineInterface, prompt: string, cwd: string, isEditing: boolean, skills: Skill[] = [], canReadFolders = true) {
   const global = (await readText($, await memoryFile($, 'global'))).slice(-MEMORY_CHARS)
   const project = (await readText($, await memoryFile($, 'project'))).slice(-MEMORY_CHARS)
   return [
@@ -466,7 +479,7 @@ async function brief($: EngineInterface, prompt: string, cwd: string, isEditing:
     global === '' ? '' : `## Shared memory: about the owner (~/.orchestra/memory.md)\n${global}`,
     project === '' ? '' : `## Shared memory: this project (.orchestra/memory.md)\n${project}`,
     await projectFiles($, cwd),
-    await skillsSection($, skills),
+    await skillsSection($, skills, canReadFolders),
     `## Request\n${prompt}`,
   ]
     .filter(part => part !== '')
@@ -644,7 +657,7 @@ async function consult(
     // command line: Codex reads it as its standard input, Antigravity is
     // told to read it.
     const dir = await staging($, id)
-    await $.fs.write(`${dir}/request.md`, await brief($, prompt, project, isEditing, skills))
+    await $.fs.write(`${dir}/request.md`, await brief($, prompt, project, isEditing, skills, player === 'codex' || !isEditing))
     let tries: string[][]
     if (player === 'codex') {
       // Model and effort come from the catalogue (plain ids), never from the request's text.
@@ -668,8 +681,10 @@ async function consult(
         isEditing ? 'accept-edits' : 'plan',
         '--add-dir',
         dir,
-        // Antigravity reads outside the project only from the folders it is given.
-        ...skills.flatMap(skill => ['--add-dir', skillFolder(skill)]),
+        // Antigravity reads outside the project only from the folders it is
+        // given. In edit mode it could write there too, into a skill every later
+        // session loads, so then it gets the skill's text in the brief alone.
+        ...(isEditing ? [] : skills.flatMap(skill => ['--add-dir', skillFolder(skill)])),
         ...(isEditing ? ['--disable-slash-commands'] : []),
         '-p',
         ask,

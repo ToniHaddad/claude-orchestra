@@ -31,8 +31,15 @@ function plain(path: string) {
 // `files`, and CLIs that answer from `answers`. Every process the mod starts
 // is recorded in `runs`, and so is every command a job tries, as the runner
 // would start it. A program named in `slow` keeps working until `finish`.
-// The skills script lists `skills`.
-function fakeMachine(on: On, answers: Record<string, string>, env: Record<string, string> = {}, slow: string[] = [], skills: Skill[] = []) {
+// The skills script finds what is asked among `skills`, or fails, or prints
+// more than the engine keeps.
+function fakeMachine(
+  on: On,
+  answers: Record<string, string>,
+  env: Record<string, string> = {},
+  slow: string[] = [],
+  skills: Skill[] | 'failed' | 'truncated' = [],
+) {
   const runs: Run[] = []
   // The engine hands a hook each path in the host's own spelling (backslashes
   // on Windows; elsewhere the fake's C:/ paths arrive under the working
@@ -98,7 +105,13 @@ function fakeMachine(on: On, answers: Record<string, string>, env: Record<string
       const dir = e.argv[3] ?? ''
       return ok(files.has(`${dir}/done.json`) ? 'done\n' : dead.has(plain(dir)) || !files.has(`${dir}/job.json`) ? 'lost\n' : 'playing\n')
     }
-    if (program === 'node' && e.argv[2] === SKILLS) return ok(JSON.stringify(skills))
+    if (program === 'node' && e.argv[2] === SKILLS) {
+      if (skills === 'failed') return { value: { exitCode: 1, stdout: '', stderr: 'boom', isStdoutTruncated: false, isStderrTruncated: false } }
+      if (skills === 'truncated') return { value: { exitCode: 0, stdout: '{"picked":[],"names":[]}', stderr: '', isStdoutTruncated: true, isStderrTruncated: false } }
+      const wanted = e.argv.slice(5).map(name => name.split(':').pop())
+      const names = skills.map(s => (s.plugin === undefined ? s.name : `${s.plugin}:${s.name}`))
+      return ok(JSON.stringify({ picked: skills.filter(s => wanted.includes(s.name)), names }))
+    }
     if (program === 'node') return ok(answers.node ?? '')
     const answer = answers[program]
     return answer === undefined ? { deny: `${program}: command not found` } : ok(answer)
@@ -539,15 +552,58 @@ test('a call with skills puts each skill and its folder in the brief', async ($,
   expect(agy?.argv.join(' ')).toContain('--add-dir C:/plugins/writing/skills/plain-words')
 })
 
-test('a long skill is cut, and the brief says where the rest is', async ($, on) => {
+test('a long skill is cut at 12,000 characters, and the brief says where the rest is', async ($, on) => {
   const runs = fakeMachine(on, { codex: 'ok' }, {}, [], [TIDY])
-  runs.files.set(TIDY.path, 'x'.repeat(20_000))
+  const head = Array.from({ length: 1200 }, (_, i) => `line${String(i).padStart(4, '0')}`).join('\n').slice(0, 12_000)
+  runs.files.set(TIDY.path, `${head}TAIL-PAST-THE-CAP`)
 
   await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't38', prompt: 'hi', model: 'gpt-6-luna', skills: ['tidy-notes'] })
 
   const stdin = runs.find(r => r.argv[0] === 'codex')?.stdin ?? ''
-  expect(stdin).toContain(`[Cut at 12000 characters: read the rest in ${TIDY.path}.]`)
-  expect(stdin).not.toContain('x'.repeat(12_001))
+  expect(head.length).toBe(12_000)
+  expect(stdin).toContain(`${head}\n\n[Cut at 12000 characters: read the rest in ${TIDY.path}.]`)
+  expect(stdin).not.toContain('TAIL-PAST-THE-CAP')
+})
+
+test('a skill of exactly 12,000 characters is given whole, with no cut notice', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'ok' }, {}, [], [TIDY])
+  runs.files.set(TIDY.path, `${'y'.repeat(11_999)}z`)
+
+  await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't38b', prompt: 'hi', model: 'gpt-6-luna', skills: ['tidy-notes'] })
+
+  const stdin = runs.find(r => r.argv[0] === 'codex')?.stdin ?? ''
+  expect(stdin).toContain(`${'y'.repeat(11_999)}z\n\n## Request`)
+  expect(stdin).not.toContain('[Cut at')
+})
+
+test('Gemini gets the skill folders to read in answer mode only, never where it may write', async ($, on) => {
+  const runs = fakeMachine(on, { agy: 'ok' }, {}, [], [TIDY])
+  runs.files.set(TIDY.path, 'Sort notes by date.')
+  const folder = 'C:/Users/user/.claude/skills/tidy-notes'
+
+  await $.tool.call({ tool: 'mcp__orchestra__ask_gemini', tool_use_id: 't44', prompt: 'Tidy', model: 'gemini-4-argon', skills: ['tidy-notes'] })
+  await $.tool.call({ tool: 'mcp__orchestra__ask_gemini', tool_use_id: 't45', prompt: 'Tidy', model: 'gemini-4-argon', skills: ['tidy-notes'], mode: 'edit' })
+
+  const [answer, edit] = runs.filter(r => r.argv[0] === 'agy' && r.argv.includes('-p'))
+  expect(answer?.argv.join(' ')).toContain(`--add-dir ${folder}`)
+  expect(edit?.argv).toContain('accept-edits')
+  expect(edit?.argv).not.toContain(folder)
+  const briefs = [...runs.files.entries()].filter(([path]) => path.endsWith('/request.md')).map(([, text]) => text)
+  expect(briefs.some(text => text.includes(`Folder: ${folder} (you may not be able to read it: follow the text below)`) && text.includes('Sort notes by date.'))).toBe(true)
+})
+
+test('a skill scan that fails is refused as not listed, not as no skills', async ($, on) => {
+  fakeMachine(on, { codex: 'ok' }, {}, [], 'failed')
+  const failed = await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't46', prompt: 'hi', model: 'gpt-6-luna', skills: ['tidy-notes'] })
+  expect(String(failed.deny)).toContain('The installed skills could not be listed')
+})
+
+test('a skill scan whose output was truncated is refused as not listed', async ($, on) => {
+  const runs = fakeMachine(on, { codex: 'ok' }, {}, [], 'truncated')
+  const cut = await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't47', prompt: 'hi', model: 'gpt-6-luna', skills: ['tidy-notes'] })
+  expect(String(cut.deny)).toContain('The installed skills could not be listed')
+  expect(String(cut.deny)).not.toContain('no skills')
+  expect(runs.find(r => r.argv[0] === 'codex')).toBe(undefined)
 })
 
 test('an unknown skill is refused with the closest installed names', async ($, on) => {

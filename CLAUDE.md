@@ -66,6 +66,7 @@ hooks/node-scripts.ts            `node -e` helpers (the hooks runtime has no Nod
 types/index.d.ts                 shared types and the plugin's state
 tests/orchestra.test.ts          tests against a faked machine, no credits spent
 tests/runner-smoke.cjs           the real job runner, run by hand
+tests/skills-smoke.cjs           the real skills script, run by hand
 .githooks/pre-commit             the private-word check
 ```
 
@@ -75,3 +76,5 @@ tests/runner-smoke.cjs           the real job runner, run by hand
 - Validate the manifests: `claude plugin validate .`
 - The real job runner (after any change to `LAUNCH`, `RUNNER` or `WAIT` in
   `hooks/node-scripts.ts`, which the tests fake): `node tests/runner-smoke.cjs`
+- The real skills script (after any change to `SKILLS` in
+  `hooks/node-scripts.ts`, which the tests fake): `node tests/skills-smoke.cjs`

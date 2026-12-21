@@ -132,7 +132,7 @@ the project's file list).
 hooks/register.tsx      the mod: routing section, tools, commands, pane
 hooks/node-scripts.ts   small `node -e` programs: folders, appends, image copies, the skills index, the job runner
 types/index.d.ts        Player, Model, Catalog, Skill, Performance
-tests/                  the mod run against a faked machine; a smoke test of the real job runner
+tests/                  the mod run against a faked machine; smoke tests of the real job runner and skills script
 ```
 
 - **Jobs, not awaited processes.** The engine ends any process a hook waits
