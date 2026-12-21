@@ -554,7 +554,7 @@ test('a call with skills puts each skill and its folder in the brief', async ($,
 
 test('a long skill is cut at 12,000 characters, and the brief says where the rest is', async ($, on) => {
   const runs = fakeMachine(on, { codex: 'ok' }, {}, [], [TIDY])
-  const head = Array.from({ length: 1200 }, (_, i) => `line${String(i).padStart(4, '0')}`).join('\n').slice(0, 12_000)
+  const head = Array.from({ length: 1400 }, (_, i) => `line${String(i).padStart(4, '0')}`).join('\n').slice(0, 12_000)
   runs.files.set(TIDY.path, `${head}TAIL-PAST-THE-CAP`)
 
   await $.tool.call({ tool: 'mcp__orchestra__ask_codex', tool_use_id: 't38', prompt: 'hi', model: 'gpt-6-luna', skills: ['tidy-notes'] })
