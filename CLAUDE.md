@@ -67,6 +67,7 @@ types/index.d.ts                 shared types and the plugin's state
 tests/orchestra.test.ts          tests against a faked machine, no credits spent
 tests/runner-smoke.cjs           the real job runner, run by hand
 tests/skills-smoke.cjs           the real skills script, run by hand
+tests/skills-install-smoke.cjs   the real skill fetch and catalogue search, run by hand
 .githooks/pre-commit             the private-word check
 ```
 
@@ -78,3 +79,7 @@ tests/skills-smoke.cjs           the real skills script, run by hand
   `hooks/node-scripts.ts`, which the tests fake): `node tests/runner-smoke.cjs`
 - The real skills script (after any change to `SKILLS` in
   `hooks/node-scripts.ts`, which the tests fake): `node tests/skills-smoke.cjs`
+- The real skill fetch and catalogue search (after any change to
+  `SKILL_FETCH`, `SKILL_SEARCH` or the shared frontmatter reader, which the
+  tests fake): `node tests/skills-install-smoke.cjs` (it needs git, and the
+  network for its one search)
