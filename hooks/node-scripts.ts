@@ -74,23 +74,9 @@ console.log(JSON.stringify(models.filter(m => m.visibility === 'list').map(m => 
 }))))
 `
 
-// skills <home> <project> <name...>: finds the installed skills a call asked
-// for by name (`name` or `plugin:name`), and prints
-//   { picked: [{ name, description, path, plugin? }], names: [label, ...] }
-// picked: every installed skill whose name is one of the bare names asked
-// (path its SKILL.md, plugin the plugin that ships it); names: the label of
-// every installed skill (`plugin:name` or `name`), for the closest names when
-// one is unknown. It looks in <project>/.claude/skills, then ~/.claude/skills
-// (so a project's skill wins over the home folder's of the same name), then
-// every plugin that ~/.claude/plugins/installed_plugins.json lists for the
-// whole account or for this project, a few levels deep, and reads each
-// SKILL.md's frontmatter. A folder or file that is missing is skipped.
-export const SKILLS = String.raw`
-const fs = require('fs'), path = require('path')
-const [home, project, ...asked] = process.argv.slice(1)
-const wanted = new Set(asked.map(name => name.split(':').pop()))
-const picked = [], names = [], seen = new Set()
-const same = (a, b) => path.resolve(a).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === path.resolve(b).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+// value(lines, key): one key of a SKILL.md's frontmatter, given its lines.
+// Shared by the scripts that read skills, so they read a name the same way.
+const FRONTMATTER = String.raw`
 function value(lines, key) {
   const i = lines.findIndex(line => line.startsWith(key + ':'))
   if (i < 0) return ''
@@ -108,11 +94,35 @@ function value(lines, key) {
   if (quoted) return quoted[2]
   return text.replace(/\s+#.*$/, '').trim()
 }
-function add(file, plugin) {
+function frontmatter(file) {
   let text = ''
-  try { text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '') } catch { return }
+  try { text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '') } catch { return null }
   const head = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)
-  const lines = head ? head[1].split(/\r?\n/) : []
+  return head ? head[1].split(/\r?\n/) : []
+}
+`
+
+// skills <home> <project> <name...>: finds the installed skills a call asked
+// for by name (`name` or `plugin:name`), and prints
+//   { picked: [{ name, description, path, plugin? }], names: [label, ...] }
+// picked: every installed skill whose name is one of the bare names asked
+// (path its SKILL.md, plugin the plugin that ships it); names: the label of
+// every installed skill (`plugin:name` or `name`), for the closest names when
+// one is unknown. It looks in <project>/.claude/skills, then ~/.claude/skills
+// (so a project's skill wins over the home folder's of the same name), then
+// every plugin that ~/.claude/plugins/installed_plugins.json lists for the
+// whole account or for this project, a few levels deep, and reads each
+// SKILL.md's frontmatter. A folder or file that is missing is skipped.
+export const SKILLS = String.raw`
+const fs = require('fs'), path = require('path')
+const [home, project, ...asked] = process.argv.slice(1)
+const wanted = new Set(asked.map(name => name.split(':').pop()))
+const picked = [], names = [], seen = new Set()
+const same = (a, b) => path.resolve(a).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === path.resolve(b).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+${FRONTMATTER}
+function add(file, plugin) {
+  const lines = frontmatter(file)
+  if (lines === null) return
   const name = value(lines, 'name') || path.basename(path.dirname(file))
   const label = plugin ? plugin + ':' + name : name
   if (seen.has(label)) return
@@ -307,4 +317,139 @@ while (now === 'playing' && Date.now() < deadline) {
   now = state()
 }
 console.log(now)
+`
+
+// skill-search <query> <limit>: asks the public skills catalogue (skills.sh)
+// and prints { skills: [{ id, source, skillId, name, installs }] }, or
+// { error } when it cannot be reached or answers with something else. What it
+// prints is third-party text: the mod checks every field before it uses one.
+// Strings are cut short here only so that the output stays small.
+export const SKILL_SEARCH = `
+const [query, limit] = process.argv.slice(1)
+const url = 'https://skills.sh/api/search?q=' + encodeURIComponent(query) + '&limit=' + encodeURIComponent(limit)
+const field = v => (typeof v === 'string' ? v.slice(0, 300) : typeof v === 'number' ? v : null)
+fetch(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15000) })
+  .then(async response => {
+    if (!response.ok) throw new Error('the catalogue answered HTTP ' + response.status)
+    const body = await response.json()
+    if (!body || !Array.isArray(body.skills)) throw new Error('the catalogue answered without a list of skills')
+    const skills = body.skills.slice(0, 50).map(s => (s && typeof s === 'object' ? s : {}))
+    console.log(JSON.stringify({ skills: skills.map(s => ({ id: field(s.id), source: field(s.source), skillId: field(s.skillId), name: field(s.name), installs: field(s.installs) })) }))
+  })
+  .catch(error => console.log(JSON.stringify({ error: String((error && error.message) || error).slice(0, 300) })))
+`
+
+// skill-fetch <cloneUrl> <skill> <destRoot> <workDir>: installs one skill from
+// a repository. It clones the repository's last commit into <workDir>, finds
+// the one folder that holds the skill (its SKILL.md's frontmatter `name` is
+// the skill, or, when the frontmatter names none, the folder's own name is),
+// and copies that folder to <destRoot>/<skill>, regular files and folders
+// only. Prints
+//   { path, folder, commit, files, hasScripts, scriptCount, scripts: [...], skippedLinks }
+// where scripts are the first 20 files that are not markdown, or { error } (exit 1).
+//
+// The URL it is given is the one it clones, and nothing it inherits changes
+// that or what runs:
+// - git runs without the person's own configuration (GIT_CONFIG_GLOBAL is the
+//   null device, and configuration passed through the environment is dropped),
+//   so no `insteadOf` rule rewrites the URL. The system's stays: Git for
+//   Windows needs it for TLS.
+// - A redirect is refused, so a repository moved away from a trusted owner,
+//   which still answers at the old address, does not install.
+// - Every git runs in <workDir>, a folder this script made: Windows looks for
+//   a bare program name in the working folder first.
+// - Links never come along: the checkout writes every link as a plain file,
+//   and git's own index names which entries were links (mode 120000), so they
+//   are left out whatever the checkout made of them.
+// - It never overwrites, and never leaves half a skill: the copy is made in a
+//   hidden folder beside the destination (the skills scan skips hidden
+//   folders) and renamed into place only once it is whole and the
+//   destination is still free. The clone is removed afterwards.
+export const SKILL_FETCH = String.raw`
+const fs = require('fs'), os = require('os'), path = require('path'), { spawnSync } = require('child_process')
+const [url, skill, destRoot, work] = process.argv.slice(1)
+const dest = path.join(destRoot, skill)
+const clone = path.join(work, 'repo')
+const partialPrefix = '.' + skill + '.partial-'
+const partial = path.join(destRoot, partialPrefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 8))
+const tidy = () => {
+  try { fs.rmSync(partial, { recursive: true, force: true, maxRetries: 3 }) } catch {}
+  try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 3 }) } catch {}
+}
+const fail = error => {
+  tidy()
+  console.log(JSON.stringify({ error }))
+  process.exit(1)
+}
+${FRONTMATTER}
+// Half-made copies of this skill that an earlier run left behind, an hour old or more.
+try {
+  for (const e of fs.readdirSync(destRoot, { withFileTypes: true })) {
+    if (!e.name.startsWith(partialPrefix)) continue
+    const old = path.join(destRoot, e.name)
+    try { if (Date.now() - fs.lstatSync(old).mtimeMs > 3600000) fs.rmSync(old, { recursive: true, force: true, maxRetries: 3 }) } catch {}
+  }
+} catch {}
+if (fs.existsSync(dest)) fail(dest + ' already exists: the orchestra never overwrites an installed skill.')
+try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 3 }) } catch {}
+fs.mkdirSync(work, { recursive: true })
+// Git for Windows cannot open os.devNull's spelling (\\.\nul) as a file, but reads plain nul.
+const none = process.platform === 'win32' ? 'nul' : os.devNull
+const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_GLOBAL: none }
+for (const key of Object.keys(env)) if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/i.test(key)) delete env[key]
+const git = args => spawnSync('git', args, { cwd: work, env, encoding: 'utf8', windowsHide: true, timeout: 240000, maxBuffer: 64 * 1024 * 1024 })
+const cloned = git(['-c', 'http.followRedirects=false', '-c', 'core.symlinks=false', 'clone', '--depth', '1', '--quiet', '--', url, clone])
+if (cloned.error || cloned.status !== 0) {
+  const said = String((cloned.error && cloned.error.message) || cloned.stderr || '').trim()
+  const moved = /redirect/i.test(said) ? 'the repository answers with a redirect (it may have moved to another owner), and redirects are refused: ' : ''
+  fail('git clone failed: ' + moved + said.slice(-300))
+}
+const commit = String(git(['-C', clone, 'rev-parse', 'HEAD']).stdout || '').trim()
+const found = []
+function walk(dir, depth) {
+  let entries = []
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+  if (entries.some(e => e.isFile() && e.name === 'SKILL.md')) {
+    const named = value(frontmatter(path.join(dir, 'SKILL.md')) || [], 'name')
+    if (named !== '' ? named === skill : path.basename(dir) === skill) found.push(dir)
+    return
+  }
+  if (depth === 0) return
+  for (const e of entries) if (e.isDirectory() && e.name !== '.git' && e.name !== 'node_modules') walk(path.join(dir, e.name), depth - 1)
+}
+walk(clone, 6)
+const inRepo = file => path.relative(clone, file).replace(/\\/g, '/') || '.'
+if (found.length === 0) fail('the repository has no skill "' + skill + '".')
+if (found.length > 1) fail('more than one folder holds a skill "' + skill + '": ' + found.map(inRepo).join(', '))
+const folder = inRepo(found[0])
+// What git itself records as a link, whatever the checkout wrote for it.
+const listed = git(['-C', clone, 'ls-files', '-s', '-z', '--', folder])
+if (listed.status !== 0) fail('git could not list the skill folder: ' + String(listed.stderr || '').trim().slice(-300))
+const links = new Set(String(listed.stdout).split('\0').filter(entry => entry.startsWith('120000 ')).map(entry => entry.slice(entry.indexOf('\t') + 1)))
+if (links.has((folder === '.' ? '' : folder + '/') + 'SKILL.md')) fail('the skill\'s SKILL.md is a link, which is never installed.')
+let files = 0, skippedLinks = 0
+const scripts = []
+function copy(from, to) {
+  fs.mkdirSync(to)
+  for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+    const a = path.join(from, e.name), b = path.join(to, e.name)
+    if (e.isSymbolicLink() || links.has(inRepo(a))) skippedLinks++
+    else if (e.isDirectory()) { if (e.name !== '.git' && e.name !== 'node_modules') copy(a, b) }
+    else if (e.isFile()) {
+      fs.copyFileSync(a, b, fs.constants.COPYFILE_EXCL)
+      files++
+      if (!/\.(md|markdown)$/i.test(e.name)) scripts.push(path.relative(partial, b).replace(/\\/g, '/'))
+    }
+  }
+}
+try {
+  fs.mkdirSync(destRoot, { recursive: true })
+  copy(found[0], partial)
+  if (fs.existsSync(dest)) throw new Error(dest + ' appeared while the skill was copied: the orchestra never overwrites an installed skill')
+  fs.renameSync(partial, dest)
+} catch (error) {
+  fail('the copy failed: ' + String((error && error.message) || error).slice(0, 300))
+}
+tidy()
+console.log(JSON.stringify({ path: dest, folder, commit, files, hasScripts: scripts.length > 0, scriptCount: scripts.length, scripts: scripts.slice(0, 20), skippedLinks }))
 `

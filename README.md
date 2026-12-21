@@ -53,6 +53,36 @@ plugins, and puts its SKILL.md (up to 12,000 characters) and its folder into
 the brief, under "Skills for this piece". Names only, never paths: an unknown
 name is refused with the closest installed ones.
 
+When no installed skill fits a specialised piece (an unfamiliar domain, a
+niche format or API), the head searches the public skills catalogue,
+[skills.sh](https://skills.sh), once for the task with `find_skills`. Every
+result is checked field by field (it is third-party text) and says where it
+comes from, how many installs it has, its link, and whether it is installed
+already or its GitHub owner is on your trusted list. `install_skill` installs
+one, from a trusted owner only: it clones the repository's last commit,
+copies the one folder that holds the skill into `~/.claude/skills` (never
+over a skill that is there, never a symbolic link), names its files that are
+not markdown, and logs the commit in `~/.orchestra/skills.jsonl`. The head
+can give it to Codex and Gemini at once; the session's own skill list shows
+it from the next session on. Any other result is only shown to you, with its
+link. After a specialised task with no skill that is likely to come back, the
+head offers to draft one; you decide whether it is kept.
+
+The trusted list is `~/.orchestra/trusted-sources.txt`: one GitHub owner per
+line, `#` for comments, any case. It is written with `anthropics` and
+`vercel-labs` when missing, and only you edit it. The mod refuses the
+session's own Edit and Write tools on that file, however the path is spelled
+or reached (a relative path, a link), and refuses a Bash or PowerShell
+command that names it.
+
+What this gate is, and is not: it stops the orchestra's own install tool from
+fetching from an owner who is not on the list (the clone also ignores your
+own git configuration and refuses redirects, so the URL it was given is the
+one it fetches), and it blocks the ordinary ways a session would edit the
+list. It is not a sandbox. A shell command can reach a file without naming
+it, so a session that runs shell commands is still bound only by your own
+Claude Code permission settings.
+
 `ask_codex` and `ask_gemini` refuse a call that names no model, so no model
 gets the work by default. The models come from `~/.orchestra/models.json`,
 which the mod rebuilds once a day from Codex's own catalogue and
@@ -68,12 +98,13 @@ which the mod rebuilds once a day from Codex's own catalogue and
 | `/orchestra-models [refresh]` | Show the models each player offers, or ask the CLIs again |
 | `/image [codex\|gemini\|both] <description>` | Draw an image into the current folder |
 | `/remember [global] <note>` | Add to the shared memory |
+| `/skills-find <query>` | Search the skills catalogue; marks trusted owners and installed skills |
 | `/orchestra-memory` | Show the account-wide and project memory |
 | `/tracker` | Last 15 consultations and images, across all projects |
 | `/orchestra-pane` | Live pane: who is playing, done, failed |
 
 The model gets the same as tools: `ask_codex`, `ask_gemini`, `collect`,
-`generate_image`, `remember`.
+`generate_image`, `remember`, and `find_skills` and `install_skill`.
 
 Every player is briefed with the shared memory and the project's file list
 (`git ls-files`) and can read the project's files. In `answer` mode both run
@@ -110,6 +141,7 @@ All are environment variables, read on the machine the session runs on.
 | `ORCHESTRA_CODEX` | Full path of the Codex executable to run in place of the one on `PATH`. |
 | `ORCHESTRA_WAIT_S` | Seconds a call waits for its answer before it hands back a job id. Unset: 120. `0`: every call comes back as a job at once. At most 540. |
 | `ORCHESTRA_MAX_MIN` | Minutes after which a job still running is stopped, with everything it started. Unset: 120. |
+| `ORCHESTRA_SKILLS_DIR` | Folder `install_skill` installs into. Unset: `~/.claude/skills`. |
 
 ## Where it keeps things
 
@@ -118,21 +150,24 @@ All are environment variables, read on the machine the session runs on.
 ~/.orchestra/tracker.jsonl      one line per call, with its model and effort
 ~/.orchestra/models.json        the models each player offers, rebuilt daily
 ~/.orchestra/staging/           per-request working folders (safe to delete)
+~/.orchestra/trusted-sources.txt  GitHub owners skills may be installed from (yours to edit)
+~/.orchestra/skills.jsonl       one line per skill installed: source, commit, path
 <project>/.orchestra/memory.md  decisions about one project
 ```
 
-All of it stays on your machine. The mod sends nothing anywhere itself: a
-request leaves the machine only through the Codex and Antigravity CLIs you
-signed in to, and it carries the brief (your request, the shared memory and
-the project's file list).
+All of it stays on your machine. A request leaves the machine only through
+the Codex and Antigravity CLIs you signed in to, and it carries the brief
+(your request, the shared memory and the project's file list). The mod's own
+traffic is a skills search (the query goes to skills.sh) and a skill install
+(a `git clone` from GitHub).
 
 ## Architecture
 
 ```
 hooks/register.tsx      the mod: routing section, tools, commands, pane
-hooks/node-scripts.ts   small `node -e` programs: folders, appends, image copies, the skills index, the job runner
+hooks/node-scripts.ts   small `node -e` programs: folders, appends, image copies, the skills index, the catalogue search, the skill fetch, the job runner
 types/index.d.ts        Player, Model, Catalog, Skill, Performance
-tests/                  the mod run against a faked machine; smoke tests of the real job runner and skills script
+tests/                  the mod run against a faked machine; smoke tests of the real job runner, skills script and skill fetch
 ```
 
 - **Jobs, not awaited processes.** The engine ends any process a hook waits
